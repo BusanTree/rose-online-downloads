@@ -1,0 +1,4889 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a7a0b87..22c3fed 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1555,7 +1555,6 @@ checksum = "0d6ef0072f8a535281e4876be788938b528e9a1d43900b82c2569af7da799125"
+ [[package]]
+ name = "ecolor"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -1563,7 +1562,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "ahash",
+  "epaint",
+@@ -1589,7 +1587,6 @@ checksum = "60b1af1c220855b6ceac025d3f6ecdd2b7c4894bfe9cd9bda4fbb4bc7c0d4cf0"
+ [[package]]
+ name = "emath"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -1670,7 +1667,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "ab_glyph",
+  "ahash",
+@@ -3592,7 +3588,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "rose-offline-client"
+-version = "0.1.0"
++version = "0.2.0"
+ dependencies = [
+  "anyhow",
+  "arrayvec",
+@@ -3637,6 +3633,9 @@ dependencies = [
+  "thiserror",
+  "tokio",
+  "toml",
++ "toml_edit 0.19.15",
++ "ttf-parser",
++ "wgpu",
+  "windows-sys 0.52.0",
+ ]
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index 3422271..e9bf798 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "rose-offline-client"
+-version = "0.1.0"
++version = "0.2.0"
+ edition = "2021"
+ 
+ [dependencies]
+@@ -35,8 +35,11 @@ pelite = "0.10.0"
+ rand = "0.8"
+ serde = "1.0"
+ thiserror = "1.0"
+-tokio = { version = "1.17", features = ["rt", "net", "sync", "macros", "io-util"] }
++tokio = { version = "1.17", features = ["rt", "net", "sync", "macros", "io-util", "time"] }
+ toml = "0.7.2"
++toml_edit = "0.19"
++wgpu = "0.16.3"
++ttf-parser = "0.25"
+ quick-xml = { version = "0.26.0", features = ["serialize"] }
+ regex = "1"
+ rose-data = { path = "../rose-offline/rose-data" }
+@@ -74,7 +77,7 @@ features = [
+ bevy = { git = "https://github.com/exjam/bevy", rev = "b3b09ca110d42b406e7453ccda8394bc1b03440c" }
+ bevy_egui = { git = "https://github.com/exjam/bevy_egui", rev = "cc94933c647ed4e6cba48a559f70cc69cb2f1708" }
+ dolly = { git = "https://github.com/exjam/dolly", rev = "007862856f95c2b75b1e18ade4f4e35cfe6829a5" }
+-egui = { git = "https://github.com/exjam/egui", rev = "cc52964889bf41d3268a553836515f7e17fc6e48" }
++egui = { path = "../egui/crates/egui" }
+ oddio = { git = "https://github.com/exjam/oddio", rev = "3c20292903fe629d7eab08c1790db70b9fddac96" }
+ pelite = { git = "https://github.com/exjam/pelite", rev = "750b4aea126b1248b46e52cf2b9ad288d01e698c" }
+ winit = { git = "https://github.com/exjam/winit", rev = "5c5519c5c192e1eb6eda5f3420d467131d3273bb" }
+diff --git a/src/audio/mod.rs b/src/audio/mod.rs
+index d98b882..1a70f06 100644
+--- a/src/audio/mod.rs
++++ b/src/audio/mod.rs
+@@ -1,3 +1,5 @@
++use std::sync::{Arc, Mutex};
++
+ use bevy::prelude::{AddAsset, App, Component, IntoSystemConfigs, Last, Plugin, Resource};
+ 
+ mod audio_source;
+@@ -54,55 +56,160 @@ use self::{
+ 
+ pub struct OddioPlugin;
+ 
+-impl Plugin for OddioPlugin {
+-    fn build(&self, app: &mut App) {
+-        let host = cpal::default_host();
+-        let device = host
+-            .default_output_device()
+-            .expect("no output device available");
+-        let sample_rate = device.default_output_config().unwrap().sample_rate();
+-        let config = cpal::StreamConfig {
+-            channels: 2,
++/// Renders the root mixer into whatever channel layout / sample format the output device uses.
++struct OutputRenderer {
++    root_mixer: Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++    sample_rate: u32,
++    frames: Vec<[f32; 2]>,
++    reported_signal: bool,
++}
++
++impl OutputRenderer {
++    fn new(
++        root_mixer: Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++        sample_rate: u32,
++    ) -> Self {
++        Self {
++            root_mixer,
+             sample_rate,
+-            buffer_size: cpal::BufferSize::Default,
+-        };
++            frames: Vec::new(),
++            reported_signal: false,
++        }
++    }
+ 
++    fn render(&mut self, num_frames: usize) -> &[[f32; 2]] {
++        self.frames.clear();
++        self.frames.resize(num_frames, [0.0; 2]);
++
++        if let Ok(root_mixer) = self.root_mixer.lock() {
++            oddio::run(&*root_mixer, self.sample_rate, &mut self.frames);
++        }
++
++        if !self.reported_signal {
++            let peak = self
++                .frames
++                .iter()
++                .fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs()));
++            if peak > 0.0001 {
++                self.reported_signal = true;
++                log::info!("Audio: first audible samples sent to output (peak {:.4})", peak);
++            }
++        }
++
++        &self.frames
++    }
++
++    fn write<T: cpal::SizedSample + cpal::FromSample<f32>>(
++        &mut self,
++        data: &mut [T],
++        channels: usize,
++    ) {
++        let frames = self.render(data.len() / channels);
++        for (out, [left, right]) in data.chunks_mut(channels).zip(frames.iter()) {
++            if channels == 1 {
++                out[0] = T::from_sample((left + right) * 0.5);
++            } else {
++                out[0] = T::from_sample(*left);
++                out[1] = T::from_sample(*right);
++                for sample in out[2..].iter_mut() {
++                    *sample = T::from_sample(0.0f32);
++                }
++            }
++        }
++    }
++}
++
++fn build_output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
++    device: &cpal::Device,
++    config: &cpal::StreamConfig,
++    mut renderer: OutputRenderer,
++) -> Result<cpal::Stream, anyhow::Error> {
++    let channels = config.channels.max(1) as usize;
++    let stream = device.build_output_stream(
++        config,
++        move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.write(data, channels),
++        |err| log::error!("Audio: output stream error: {}", err),
++        None,
++    )?;
++    stream.play()?;
++    Ok(stream)
++}
++
++fn open_output_device(
++    root_mixer: &Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++) -> Result<(cpal::Stream, u32), anyhow::Error> {
++    let host = cpal::default_host();
++    let device = host
++        .default_output_device()
++        .ok_or_else(|| anyhow::anyhow!("no output device available"))?;
++    let supported = device.default_output_config()?;
++    let sample_format = supported.sample_format();
++    let config = supported.config();
++    let sample_rate = config.sample_rate.0;
++    let renderer = OutputRenderer::new(root_mixer.clone(), sample_rate);
++
++    // Use the device's own mix format, forcing stereo f32 fails on e.g. surround or 16 bit devices
++    let stream = match sample_format {
++        cpal::SampleFormat::F32 => build_output_stream::<f32>(&device, &config, renderer),
++        cpal::SampleFormat::I16 => build_output_stream::<i16>(&device, &config, renderer),
++        cpal::SampleFormat::U16 => build_output_stream::<u16>(&device, &config, renderer),
++        cpal::SampleFormat::I32 => build_output_stream::<i32>(&device, &config, renderer),
++        format => Err(anyhow::anyhow!("unsupported sample format {:?}", format)),
++    }?;
++
++    log::info!(
++        "Audio: opened output device \"{}\" ({:?}, {} Hz, {} channels, {:?})",
++        device.name().unwrap_or_default(),
++        host.id(),
++        sample_rate,
++        config.channels,
++        sample_format,
++    );
++    Ok((stream, sample_rate))
++}
++
++impl Plugin for OddioPlugin {
++    fn build(&self, app: &mut App) {
+         let (mut root_mixer_handle, root_mixer) = oddio::split(oddio::Mixer::new());
+         let (scene_handle, scene) = oddio::split(oddio::SpatialScene::new());
+         root_mixer_handle.control().play(scene);
++        let root_mixer = Arc::new(Mutex::new(root_mixer));
++
++        let sample_rate = match open_output_device(&root_mixer) {
++            Ok((stream, sample_rate)) => {
++                app.insert_non_send_resource(stream);
++                sample_rate
++            }
++            Err(error) => {
++                log::error!("Audio: no sound, could not open output device: {}", error);
+ 
+-        let stream = device
+-            .build_output_stream(
+-                &config,
+-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+-                    let frames = oddio::frame_stereo(data);
+-                    oddio::run(&root_mixer, sample_rate.0, frames);
+-                },
+-                move |err| {
+-                    eprintln!("{}", err);
+-                },
+-                None,
+-            )
+-            .unwrap();
+-        stream.play().unwrap();
+-
+-        app.insert_non_send_resource(stream)
+-            .insert_resource(OddioContext {
+-                mixer: root_mixer_handle,
+-                spatial: scene_handle,
+-                sample_rate: sample_rate.0,
+-            })
+-            .add_asset::<AudioSource>()
+-            .init_asset_loader::<OggLoader>()
+-            .init_asset_loader::<WavLoader>()
+-            .add_systems(
+-                Last,
+-                (
+-                    spatial_sound_gain_changed_system.before(spatial_sound_system),
+-                    spatial_sound_system,
+-                    global_sound_gain_changed_system.before(global_sound_system),
+-                    global_sound_system,
+-                ),
+-            );
++                // Keep consuming audio so that sounds still finish and get cleaned up
++                let sample_rate = 48000;
++                let mut renderer = OutputRenderer::new(root_mixer, sample_rate);
++                std::thread::spawn(move || loop {
++                    renderer.render(sample_rate as usize / 50);
++                    std::thread::sleep(std::time::Duration::from_millis(20));
++                });
++                sample_rate
++            }
++        };
++
++        app.insert_resource(OddioContext {
++            mixer: root_mixer_handle,
++            spatial: scene_handle,
++            sample_rate,
++        })
++        .add_asset::<AudioSource>()
++        .init_asset_loader::<OggLoader>()
++        .init_asset_loader::<WavLoader>()
++        .add_systems(
++            Last,
++            (
++                spatial_sound_gain_changed_system.before(spatial_sound_system),
++                spatial_sound_system,
++                global_sound_gain_changed_system.before(global_sound_system),
++                global_sound_system,
++            ),
++        );
+     }
+ }
+diff --git a/src/events/chatbox_event.rs b/src/events/chatbox_event.rs
+index 7c0ae2f..142add3 100644
+--- a/src/events/chatbox_event.rs
++++ b/src/events/chatbox_event.rs
+@@ -1,8 +1,9 @@
+ use bevy::prelude::Event;
+ 
+-#[derive(Event)]
++#[derive(Event, Clone)]
+ pub enum ChatboxEvent {
+     Say(String, String),
++    Npc(rose_data::NpcId, String, String),
+     Shout(String, String),
+     Whisper(String, String),
+     Announce(Option<String>, String),
+diff --git a/src/lib.rs b/src/lib.rs
+index 8b8cd73..570538f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -43,12 +43,14 @@ pub mod components;
+ pub mod effect_loader;
+ pub mod events;
+ pub mod exe_resource_loader;
++pub mod localization;
+ pub mod model_loader;
+ pub mod protocol;
+ pub mod render;
+ pub mod resources;
+ pub mod scripting;
+ pub mod systems;
++pub mod text_input;
+ pub mod ui;
+ pub mod vfs_asset_io;
+ pub mod zms_asset_loader;
+@@ -63,6 +65,10 @@ use events::{
+     SkillHitSoundEvent, SpawnEffectEvent, SpawnProjectileEvent, SystemFuncEvent, UseItemEvent,
+     WorldChatBubbleEvent, WorldConnectionEvent, ZoneEvent,
+ };
++use localization::{
++    apply_language_system, language_hotkey_system, localize_ui_textures_system,
++    ui_language_switch_system, Language, LocalizationState, LocalizedData,
++};
+ use model_loader::ModelLoader;
+ use render::{DamageDigitMaterial, RoseRenderPlugin};
+ use resources::{
+@@ -274,6 +280,8 @@ pub struct GameConfig {
+     pub data_version: String,
+     pub network_version: String,
+     pub ui_version: String,
++    /// Display language, "en" or "ko"
++    pub language: String,
+ }
+ 
+ impl Default for GameConfig {
+@@ -282,6 +290,7 @@ impl Default for GameConfig {
+             data_version: "irose".into(),
+             network_version: "irose".into(),
+             ui_version: "irose".into(),
++            language: Language::default().code().into(),
+         }
+     }
+ }
+@@ -380,6 +389,9 @@ impl Default for SoundConfig {
+ #[derive(Default, Deserialize)]
+ #[serde(default)]
+ pub struct Config {
++    /// Where the configuration was loaded from, in game language changes are saved there
++    #[serde(skip)]
++    pub config_path: Option<PathBuf>,
+     pub account: AccountConfig,
+     pub auto_login: AutoLoginConfig,
+     pub filesystem: FilesystemConfig,
+@@ -402,8 +414,9 @@ pub fn load_config(path: &Path) -> Config {
+         }
+     };
+ 
+-    match toml::from_str(&toml_str) {
+-        Ok(config) => {
++    match toml::from_str::<Config>(&toml_str) {
++        Ok(mut config) => {
++            config.config_path = Some(path.to_path_buf());
+             println!("Read configuration from {}", path.to_string_lossy());
+             config
+         }
+@@ -489,6 +502,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+             (1920.0, 1080.0)
+         };
+ 
++    localization::set_language(Language::from_code(&config.game.language));
++    egui::widget_text::set_text_translator(localization::translate);
++
+     let mut app = App::new();
+ 
+     // Must Initialise asset server before asset plugin
+@@ -575,6 +591,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+             ..Default::default()
+         },
+         OddioPlugin,
++        text_input::TextInputPlugin,
+     ));
+ 
+     // Initialise rose stuff
+@@ -1003,6 +1020,28 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+ 
+     app.add_systems(PostUpdate, ui_drag_and_drop_system);
+ 
++    // Language can be changed on every screen
++    app.add_systems(
++        PreUpdate,
++        (
++            language_hotkey_system,
++            apply_language_system,
++            localize_ui_textures_system,
++        )
++            .chain(),
++    );
++    app.add_systems(
++        Update,
++        ui_language_switch_system
++            .run_if(|state: Res<State<AppState>>| {
++                matches!(
++                    state.get(),
++                    AppState::GameLogin | AppState::GameCharacterSelect
++                )
++            })
++            .in_set(UiSystemSets::UiLast),
++    );
++
+     // Setup network
+     let (network_thread_tx, network_thread_rx) =
+         tokio::sync::mpsc::unbounded_channel::<NetworkThreadMessage>();
+@@ -1016,6 +1055,10 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+             login_connection_system,
+             world_connection_system,
+             game_connection_system,
++            systems::connection_recovery_system
++                .after(login_connection_system)
++                .after(world_connection_system)
++                .after(game_connection_system),
+         ),
+     );
+ 
+@@ -1043,6 +1086,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+ 
+     match config.game.data_version.as_str() {
+         "irose" => {
++            app.insert_resource(LanguageConfigPath(config.config_path.clone()));
+             app.add_systems(Startup, load_game_data_irose);
+         }
+         "custom" => {}
+@@ -1096,32 +1140,52 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+     network_thread.join().ok();
+ }
+ 
++#[derive(bevy::prelude::Resource)]
++struct LanguageConfigPath(Option<PathBuf>);
++
+ fn load_game_data_irose(
+     mut commands: Commands,
+     vfs_resource: Res<VfsResource>,
+     asset_server: Res<AssetServer>,
++    language_config_path: Res<LanguageConfigPath>,
+ ) {
+-    let string_database = rose_data_irose::get_string_database(&vfs_resource.vfs, 1)
+-        .expect("Failed to load string database");
+-
+-    let items = Arc::new(
+-        rose_data_irose::get_item_database(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load item database"),
+-    );
+-    let npcs = Arc::new(
+-        rose_data_irose::get_npc_database(
+-            &vfs_resource.vfs,
+-            string_database.clone(),
+-            &NpcDatabaseOptions {
+-                load_frame_data: false,
+-            },
+-        )
+-        .expect("Failed to load npc database"),
+-    );
+-    let skills = Arc::new(
+-        rose_data_irose::get_skill_database(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load skill database"),
++    // Both languages stay loaded for the lifetime of the app, so changing language is instant
++    // and the &'static str borrowed from the string databases always remain valid.
++    let localized_data = Language::ALL.map(|language| {
++        LocalizedData::load(&vfs_resource.vfs, language).unwrap_or_else(|error| {
++            panic!("Failed to load {} game data: {}", language.code(), error)
++        })
++    });
++    localization::load_game_text(
++        &vfs_resource.vfs,
++        &localized_data[Language::English as usize].string_database,
++        &localized_data[Language::Korean as usize].string_database,
+     );
++    let language = localization::current_language();
++    log::info!("Display language: {}", language.code());
++
++    let LocalizedData {
++        string_database,
++        client_strings,
++        items,
++        npcs,
++        skills,
++        job_class,
++        quests,
++        status_effects,
++        zone_list,
++    } = &localized_data[language as usize];
++    let (string_database, client_strings) = (string_database.clone(), client_strings.clone());
++    let (items, npcs, skills) = (items.clone(), npcs.clone(), skills.clone());
++    let (job_class, quests) = (job_class.clone(), quests.clone());
++    let (status_effects, zone_list) = (status_effects.clone(), zone_list.clone());
++
++    commands.insert_resource(LocalizationState::new(
++        language_config_path.0.clone(),
++        localized_data,
++        language,
++    ));
++
+     let character_motion_database = Arc::new(
+         rose_data_irose::get_character_motion_database(
+             &vfs_resource.vfs,
+@@ -1135,10 +1199,6 @@ fn load_game_data_irose(
+         rose_data_irose::get_zone_database(&vfs_resource.vfs, string_database.clone())
+             .expect("Failed to load zone database"),
+     );
+-    let zone_list = Arc::new(
+-        rose_data_irose::get_zone_list(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load zone list"),
+-    );
+     let sounds = rose_data_irose::get_sound_database(&vfs_resource.vfs)
+         .expect("Failed to load sound database");
+ 
+@@ -1156,33 +1216,23 @@ fn load_game_data_irose(
+         ),
+         animation_event_flags: rose_data_irose::get_animation_event_flags(),
+         character_motion_database,
+-        client_strings: rose_data_irose::get_client_strings(string_database.clone())
+-            .expect("Failed to load client strings"),
++        client_strings,
+         data_decoder: rose_data_irose::get_data_decoder(),
+         effect_database: rose_data_irose::get_effect_database(&vfs_resource.vfs)
+             .expect("Failed to load effect database"),
+         items,
+-        job_class: Arc::new(
+-            rose_data_irose::get_job_class_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load job class database"),
+-        ),
++        job_class,
+         npcs,
+         products: Arc::new(
+             rose_data_irose::get_product_database(&vfs_resource.vfs)
+                 .expect("Failed to load product database"),
+         ),
+-        quests: Arc::new(
+-            rose_data_irose::get_quest_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load quest database"),
+-        ),
++        quests,
+         skills,
+         skybox: rose_data_irose::get_skybox_database(&vfs_resource.vfs)
+             .expect("Failed to load skybox database"),
+         sounds,
+-        status_effects: Arc::new(
+-            rose_data_irose::get_status_effect_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load status effect database"),
+-        ),
++        status_effects,
+         string_database,
+         zones,
+         zone_list,
+@@ -1279,16 +1329,10 @@ fn load_common_game_data(
+     ));
+ 
+     let mut fonts = egui::FontDefinitions::default();
+-    fonts.font_data.insert(
+-        "Ubuntu-M".to_owned(),
+-        egui::FontData::from_static(include_bytes!("fonts/Ubuntu-M.ttf")),
+-    );
++    let latin = fonts.families[&egui::FontFamily::Proportional].clone();
++    fonts.families.insert(egui::FontFamily::Name("Ubuntu-M".into()), latin);
+ 
+-    fonts
+-        .families
+-        .entry(egui::FontFamily::Name("Ubuntu-M".into()))
+-        .or_default()
+-        .insert(0, "Ubuntu-M".to_owned());
++    localization::add_korean_font(&mut fonts);
+ 
+     egui_context.ctx_mut().set_fonts(fonts);
+ 
+diff --git a/src/localization/free_chat.rs b/src/localization/free_chat.rs
+new file mode 100644
+index 0000000..d830e79
+--- /dev/null
++++ b/src/localization/free_chat.rs
+@@ -0,0 +1,130 @@
++//! Player text is only translated for display, never on the wire. Exact matches are
++//! instant. A separately installed local model, if present, runs off the game thread.
++use super::Language;
++use std::{collections::HashMap, sync::{OnceLock,atomic::{AtomicU64,Ordering}}};
++static REV: AtomicU64 = AtomicU64::new(0);
++pub fn revision() -> u64 { REV.load(Ordering::Acquire) }
++fn norm(s:&str) -> String {
++    s.split_whitespace().collect::<Vec<_>>().join(" ").replace('’', "'").to_ascii_lowercase()
++}
++fn quick(text:&str, target: Language) -> Option<String> {
++    static PHRASES: OnceLock<HashMap<(u8,String), &'static str>> = OnceLock::new();
++    let dict = PHRASES.get_or_init(|| {
++        let mut d = HashMap::new();
++        for line in include_str!("free_chat.tsv").lines() {
++            let Some((en,ko)) = line.split_once('\t') else {continue};
++            for (sources,dest,lang) in [(en,ko,Language::Korean),(ko,en,Language::English)] {
++                for src in sources.split('|') {
++                    d.entry((lang as u8,norm(src))).or_insert_with(||dest.split('|').next().unwrap());
++                }
++            }
++        }
++        d
++    });
++    let body = text.trim_end_matches(['!','?','.',',','~','！','？','。','…']);
++    let suffix = &text[body.len()..];
++    let whole = norm(body);
++    if let Some(s) = dict.get(&(target as u8, whole.clone())) { return Some(format!("{s}{suffix}")); }
++    // Numeric quantities are not sent through a language model for these frequent patterns.
++    if let Some(i) = whole.find(|c:char| c.is_ascii_digit()) {
++        let end = whole[i..].find(|c:char|!c.is_ascii_digit()).map_or(whole.len(), |n| i+n);
++        let n=&whole[i..end];
++        let tr=match (target, whole[..i].trim(),whole[end..].trim()) {
++            (Language::Korean,"level"|"i'm level"|"i am level"|"lvl"|"lv","")=>format!("{n}레벨이에요"),
++            (Language::English,"","레벨"|"레벨이에요"|"렙"|"렙입니다"|"레벨입니다")=>format!("Level {n}"),
++            (Language::Korean,"wait", "min"|"minutes"|"minute"|"mins")=>format!("{n}분만 기다려 주세요"),
++            (Language::English,"", "분만"|"분만 기다려 주세요"|"분만요")=>format!("Please wait {n} min"),
++            (Language::Korean,"channel"|"ch","")=>format!("{n}채널"),
++            (Language::English,"","채널"|"섭")=>format!("Channel {n}"),
++            _=>return None,
++        }; return Some(format!("{tr}{suffix}"));
++    }
++    None
++}
++fn known(s: &str,target: Language) -> Option<String> {
++    if let Some(tr)=quick(s,target){return Some(tr)}
++    // Only join full matches. Do not translate arbitrary substrings (e.g. a player's name).
++    let mut built=String::new(); let mut count=0;
++    for segment in s.split_inclusive(['.',',','!','?','。','！','？']) {
++        let t=segment.trim_start(); built.push_str(&segment[..segment.len()-t.len()]);
++        if t.is_empty() || t.chars().all(|c| c.is_ascii_punctuation()) {built.push_str(t);continue;}
++        built.push_str(&quick(t,target)?);count+=1;
++    }
++    (count>0).then_some(built)
++}
++pub fn translate(text:&str,target:Language) -> Option<String> {
++    let s=text.trim();
++    if s.is_empty() || s.len()>1024 || s.starts_with(['/','@','\\']) || s.contains("://") || s.contains('@') || s.chars().any(char::is_control) {return None;}
++    let hangul=s.chars().any(|ch| matches!(ch,'가'..='힣'|'ㄱ'..='ㆎ'|'\u{1100}'..='\u{11ff}'));
++    let opposite=if hangul {Language::English} else if s.bytes().any(|c| c.is_ascii_alphabetic()){Language::Korean}else{return None};
++    // Prepare the other language while reading the original. F11 can then use the
++    // cached translation, without waiting for a helper or replacing the original.
++    if let Some(value)=known(s,opposite){return (opposite==target).then_some(value)}
++    #[cfg(windows)]
++    if s.chars().count()<=200 && s.chars().filter(|c|c.is_alphabetic()).count()>=2 {
++        let ready=engine::lookup(s,opposite);
++        if opposite==target {return ready;}
++    }
++    None
++}
++#[cfg(windows)]
++mod engine {
++    use super::*;
++    use std::{collections::VecDeque, io::{BufRead,BufReader,Write}, os::windows::process::CommandExt, path::PathBuf, process::{Command,Stdio}, sync::{Mutex,mpsc}, time::Duration};
++    type Key=(u8,String);
++    #[derive(Default)]
++    struct Cache { values:HashMap<Key,Option<String>>, order:VecDeque<Key> }
++    static CACHE: OnceLock<Mutex<Cache>>=OnceLock::new();
++    static SENDER: OnceLock<Option<mpsc::SyncSender<Key>>>=OnceLock::new();
++    fn cache()->&'static Mutex<Cache> { CACHE.get_or_init(Default::default) }
++    pub(super) fn lookup(text:&str,lang:Language)->Option<String>{
++        let tx=SENDER.get_or_init(||{
++            let path=std::env::current_exe().ok()?.parent()?.join("translation").join("translator.exe");
++            if !path.is_file(){return None;}
++            let (tx,rx)=mpsc::sync_channel(128);
++            std::thread::Builder::new().name("chat-local".into()).spawn(move||worker(rx,path)).ok()?;
++            Some(tx)
++        }).as_ref()?;
++        let key=(lang as u8,text.to_owned());
++        let mut c=cache().lock().ok()?;
++        if let Some(prev)=c.values.get(&key){return prev.clone()}
++        tx.try_send(key.clone()).ok()?;
++        if c.order.len()>=640 {if let Some(old)=c.order.pop_front(){c.values.remove(&old);}}
++        c.order.push_back(key.clone());c.values.insert(key,None);None
++    }
++    fn worker(rx:mpsc::Receiver<Key>, path:PathBuf){
++        while let Ok(first)=rx.recv(){
++            let child=Command::new(&path).current_dir(path.parent().unwrap()).creation_flags(0x08000000)
++                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn();
++            let Ok(mut proc)=child else { return };
++            let mut input=proc.stdin.take().unwrap(); let output=proc.stdout.take().unwrap();
++            let (tx,lines)=mpsc::sync_channel(1);
++            let reader=std::thread::spawn(move||{for line in BufReader::new(output).lines(){let Ok(s)=line else{break};if tx.send(s).is_err(){break;}}});
++            let mut next=Some(first);let mut failed=false;
++            while let Some(key)=next {
++                let lang=if key.0==Language::Korean as u8 {"ko"}else{"en"};
++                if writeln!(input,"{}\t{}",lang,key.1).and_then(|_|input.flush()).is_err(){failed=true;break;}
++                match lines.recv_timeout(Duration::from_secs(90)) {
++                    Ok(line)=>{
++                        let tr=line.trim().trim_start_matches('\u{feff}');
++                        if !tr.is_empty() && tr!=key.1 && tr.len()<=1024 && !tr.chars().any(char::is_control) && !tr.starts_with(['/','@','\\']) {
++                            if let Ok(mut c)=cache().lock(){if let Some(entry)=c.values.get_mut(&key){*entry=Some(tr.into());REV.fetch_add(1,Ordering::Release);}}
++                        }
++                    }
++                    Err(_)=>{failed=true;break;}
++                }
++                next=rx.recv_timeout(Duration::from_secs(150)).ok();
++            }
++            drop(input); drop(lines); let _=proc.kill(); let _=proc.wait(); let _=reader.join();
++            if failed {return;}
++        }
++    }
++}
++#[cfg(test)] mod tests {
++    use super::*;
++    #[test] fn multilingual_history(){
++        use Language::*;
++        for (s,to,want) in [("HeLLo!",Korean,"안녕하세요!"),("안녕!",English,"Hello!"),("Where are you?",Korean,"어디에 있어요?"),("도와주세요",English,"Help"),("Hello, let's go!",Korean,"안녕하세요, 가요!"),("Channel 5",Korean,"5채널"),("12레벨",English,"Level 12"),("Wait 3 min",Korean,"3분만 기다려 주세요")] {assert_eq!(translate(s,to).as_deref(),Some(want),"{s}");}
++        for (s,to) in [("hello",English),("어디야",Korean),("/help",Korean),("@hi",Korean),("https://example.com",Korean),("\t",English),("42",Korean),("hello\nhelp",Korean)] {assert!(translate(s,to).is_none());}
++    }
++}
+diff --git a/src/localization/free_chat.tsv b/src/localization/free_chat.tsv
+new file mode 100644
+index 0000000..fb78efc
+--- /dev/null
++++ b/src/localization/free_chat.tsv
+@@ -0,0 +1,102 @@
++Hello|hi|hey|hello there|hi there|hiya	안녕하세요|안녕|하이|반가워요|ㅎㅇ|안녕하세여
++Hello everyone|hello all|hi all|hi everyone|hey everyone	다들 안녕하세요|여러분 안녕하세요|모두 안녕하세요
++Hello world	안녕 세상아|안녕하세요 세상
++Nice to meet you|nice meeting you	만나서 반가워요|만나서 반갑습니다|반갑습니다|반가워
++Welcome|welcome aboard	환영해요|환영합니다|어서 오세요|어서오세요
++Welcome back|wb	다시 오신 걸 환영해요|다시 오셨네요
++Good morning|morning	좋은 아침이에요|좋은 아침|굿모닝
++Good evening	좋은 저녁이에요|좋은 저녁
++Good night|gn|night	잘 자요|잘자요|잘 자|잘자|굿나잇
++How are you|how are you doing	잘 지내요|잘 지내|잘 지내세요
++I'm fine|i am fine|i'm good	잘 지내요|잘 지내고 있어요
++What's up|whats up|sup	무슨 일이에요|무슨 일이야
++What are you doing|what are you up to	뭐 하고 있어요|뭐해|뭐 해|뭐하세요|뭐 하세요
++Thank you|thank you very much|thanks|thanks a lot|thank u|ty|thx|tyvm	고마워요|감사합니다|감사해요|고마워|감사|ㄳ|ㄱㅅ|땡큐
++You're welcome|you are welcome|yw	천만에요|별말씀을요
++Sorry|i'm sorry|i am sorry|sry	미안해요|미안합니다|죄송합니다|미안|ㅈㅅ
++My bad|my mistake	제 실수예요|제가 잘못했어요
++No problem|np|it's okay|its ok|no worries	괜찮아요|괜찮아|문제없어요|문제 없어요|ㄱㅊ
++Are you okay|are you ok|you ok	괜찮으세요|괜찮니
++Yes|yep|yeah|yup	네|예|응|넵|ㅇㅇ
++No|nope	아니요|아니오|아니|ㄴㄴ
++OK|okay|okey|sure|got it|understood	알겠어요|오케이|알았어|ㅇㅋ|좋아요|확인
++Really|for real	정말요|진짜|진짜요|정말
++Please|pls|plz	부탁해요|제발|부탁드립니다
++Great|awesome|cool|nice	좋네요|멋져요|대박|나이스|좋다
++Good job|well done|gj|nice work	잘했어요|잘했어|수고했어요|수고하셨습니다|고생하셨습니다|수고요
++Good luck|gl	행운을 빌어요|행운을 빌어
++Congratulations|congrats|grats|gz	축하해요|축하합니다|축하해|ㅊㅋ|축하
++Have fun|glhf	즐겁게 플레이하세요|즐겜|즐겜하세요
++Good game|gg	좋은 게임이었어요|지지
++Bye|goodbye|bye bye|bye-bye|see you|see you later|cya	다음에 봐요|잘 가|잘가|잘 가요|잘가요|안녕히 가세요|또 봐요|바이|ㅂㅂ
++See you tomorrow	내일 봐요|내일 봐|내일봐
++I'll be back|brb|be right back	금방 돌아올게요|금방 올게요|잠깐 다녀올게요
++I'm back|im back|i am back	돌아왔어요|다녀왔어요|나 왔어
++I'm going offline|logging off|i have to go|gtg	이제 접속 종료할게요|저 갈게요|이제 나갈게요|이만 갈게요
++I'm new|i'm a beginner|i am new|i'm a newbie	저는 초보예요|초보입니다|처음이에요|뉴비입니다
++Anyone here|anybody here|is anyone here|is anyone online	누구 계세요|아무도 없나요|누구 있나요|사람 있나요
++Can you hear me	제 말 들리세요|들려요|들리나요
++Can you see this|can you read this	이거 보여요|보이나요|보이세요
++Test|testing|chat test	테스트|채팅 테스트|시험
++I love you|love you	사랑해요|사랑해
++I don't know|i dont know|idk	모르겠어요|몰라요|몰라
++I understand	이해했어요|이해했습니다
++I don't understand|i dont understand	이해가 안 돼요|무슨 말인지 모르겠어요
++Do you speak Korean|can you speak korean	한국어 할 줄 아세요|한국말 하세요|한국어 가능하세요
++Do you speak English|can you speak english	영어 할 줄 아세요|영어 가능하세요
++Let's go|lets go|go|go go|gogo|let's move	가요|가자|출발|출발해요|갑시다|고고|ㄱㄱ
++Let's go together|lets go together|let's play together|lets play together	같이 가요|같이 가자|함께 가요|같이 해요|같이 하자|같이 놀자|같이 놀아요
++Follow me|come with me	따라오세요|따라와|따라와요|저를 따라오세요|나 따라와
++Come here|come over here|here	여기로 오세요|이리 와|여기요|여기|이쪽으로 오세요|이리 와요
++Over here|this way	이쪽이에요|이쪽이야|여기예요
++Wait|wait a minute|wait a second|hold on|one sec|1 sec|one moment|just a moment	잠시만요|잠깐|잠깐만|잠깐만요|잠시만|기다려|기다려요|잠만|잠시
++Wait for me|wait for me please	저 좀 기다려 주세요|기다려 주세요|기다려주세요|나 좀 기다려
++Stop|stop moving	멈추세요|멈춰|멈춰요|정지
++Hurry up|quick|hurry	서두르세요|빨리|빨리 와요
++Run|run away|retreat|fall back	도망가세요|도망가|도망쳐|후퇴|빠져요
++Where are you|where r u|where are u	어디에 있어요|어디야|어디세요|어디 있어|어디예요|어디있어|어디에 계세요|지금 어디야|어디에 있나요
++Where are we going|where to|where should we go	어디로 갈까요|어디로 가요|어디 가|어디로 가
++I'm here|i am here|im here	여기 있어요|저 여기 있어요|여기 있어|도착했어요
++I'm on my way|omw|coming|i'm coming	지금 가고 있어요|가는 중|가고 있어요|지금 가요|가고 있어
++I'm lost|i am lost	길을 잃었어요|길을 잃었습니다
++Let's go back|go back	돌아가요|돌아가자
++Let's go to town|lets go to town|back to town	마을로 가요|마을 가자|마을로 가자|마을로 돌아가요
++I'm in town|i am in town	마을에 있어요|마을이에요
++Meet me in town|let's meet in town	마을에서 만나요|마을에서 만나자
++I'm ready|ready|i am ready|rdy	준비됐어요|준비 완료|준비완료|준비됐어|준비
++Are you ready|ready to go	준비되셨나요|준비됐나요|준비됐어?
++Not yet|not ready	아직이요|아직|아직 안 됐어요
++Let's hunt|lets hunt|let's go hunting|let's hunt together|lets hunt together	같이 사냥해요|사냥하자|같이 사냥하자|사냥 가자|사냥해요|사냥 가요
++Let's party|party|party up|let's team up|let's form a party	파티해요|파티|파티하자|파티 하자|파티해요|파티 해요|파티합시다
++Invite me|invite me please|invite please|invite|party please|party pls|inv|invite me to your party	파티에 초대해 주세요|초대해주세요|초대해 주세요|초대|초대좀|초대 좀|파티 초대 부탁해요|파티 부탁드립니다|파티 주세요|파티좀
++Join my party|join us	제 파티에 들어오세요|우리 파티에 오세요|파티 들어오세요
++Can I join|can i join your party|can i join the party	파티에 들어가도 될까요|파티 되나요|파티 가능할까요|저도 껴도 돼요
++Looking for party|looking for a party|lfp|lfg	파티 구해요|파티 구합니다|파티구함|파티 구함
++Party full|the party is full	파티가 가득 찼어요|파티 풀입니다|자리 없어요
++Add me|add me as a friend	친구 추가해 주세요|친추해주세요|친추해요
++Help|help me|help please|please help me|can you help me	도와주세요|도와줘|살려 주세요|살려줘|헬프|도와 주세요|도움이 필요해요
++Attack|attack now|attack it|attack them	공격하세요|공격|공격해|공격해요|공격하자
++Don't attack|do not attack|stop attacking	공격하지 마세요|공격하지 마|공격 멈춰
++Attack the boss|focus the boss	보스를 공격하세요|보스부터 잡아요|보스 공격
++Watch out|be careful|careful	조심하세요|조심해|조심|위험해요
++Heal me|heal|heal please|heal pls|i need healing	회복해 주세요|힐 주세요|힐좀|힐 좀|힐|힐 부탁해요
++Buff me|buff please|buff pls|buff	버프 주세요|버프|버프 좀|버프 부탁해요
++I'm dead|i died|dead	죽었어요|죽었다|죽었어|저 죽었어요
++Revive me|res please|rez please|res me	부활시켜 주세요|부활 좀|살려주세요
++I need potions|potions please	물약이 필요해요|물약 좀 주세요
++I'm out of mana|no mana|oom	마나가 없어요|마나 부족
++Level up|i leveled up	레벨 올랐어요|레벨업|렙업
++What level are you|what's your level	몇 레벨이세요|몇 렙이에요|몇렙|몇 렙|몇 레벨이야
++Trade|trade please	거래해요|거래|거래 부탁해요
++How much|how much is it|price	얼마예요|얼마에요|가격이 얼마예요|얼마|얼마인가요
++Too expensive|that's expensive	너무 비싸요|비싸요|너무 비싸
++My inventory is full|inventory full	가방이 가득 찼어요|인벤토리가 가득 찼어요|인벤 꽉 찼어요
++I'm lagging|lag|laggy|so laggy|it's lagging|the game is lagging	렉이 걸려요|렉|렉 걸려요|렉이 심해요|너무 느려요|렉걸려
++I can't move|i cant move|i'm stuck	움직일 수 없어요|안 움직여요|이동이 안 돼요
++I can't log in|i can't connect|i cant connect	접속이 안 돼요|접속이 안돼요|접속이 안됩니다
++I got disconnected|disconnected|dc	접속이 끊겼어요|튕겼어요|팅겼어요
++I'll reconnect|relogging|relog	다시 접속할게요|재접할게요|재접
++Good to see you	만나서 기뻐요|오랜만이에요
++Let's try again|try again	다시 해 봐요|다시 하자|다시 해보자
++Good luck everyone	모두 행운을 빌어요|다들 화이팅
++See you in game	게임에서 만나요|게임에서 만나자
+diff --git a/src/localization/ko.tsv b/src/localization/ko.tsv
+new file mode 100644
+index 0000000..2ee0067
+--- /dev/null
++++ b/src/localization/ko.tsv
+@@ -0,0 +1,438 @@
++# English<TAB>Korean. {} captures text, {0} {1} reorder. \n = newline. Lines starting with # are ignored.
++Creating character...	캐릭터 생성 중...
++Creating character	캐릭터를 만들고 있습니다
++Connecting...	접속 중...
++Connecting to game	게임에 접속하고 있습니다
++Connecting to channel	채널에 접속하고 있습니다
++Logging in	로그인하고 있습니다
++Congratulations! You are now level {}!	축하합니다! 레벨 {}이(가) 되었습니다!
++{} rejected your friend request.	{}님이 친구 요청을 거절했습니다.
++{} is not online.	{}님은 접속 중이 아닙니다.
++{} Zuly	{} 줄리
++You have succeeded in hunting {}	{} 사냥에 성공했습니다
++Ability {} has {} by {}.	{} 수치가 {2} {1}했습니다.
++increased	증가
++decreased	감소
++Ability {} has been changed to {}.	{} 수치가 {}(으)로 변경되었습니다.
++You have earned {} experience points.	경험치 {}을(를) 획득했습니다.
++You have earned {} Zuly.	{} 줄리를 획득했습니다.
++You have lost {} Zuly.	{} 줄리를 잃었습니다.
++You have earned {}.	{}을(를) 획득했습니다.
++{} has earned {}.	{}님이 {}을(를) 획득했습니다.
++Cannot pickup item, inventory full.	인벤토리가 가득 차서 아이템을 주울 수 없습니다.
++Cannot pickup item, it does not belong to you.	다른 사람의 아이템은 주울 수 없습니다.
++Failed to learn skill, you already know it.	이미 배운 스킬입니다.
++Failed to learn skill, you do not satisfy the job requirement.	직업 조건이 맞지 않아 스킬을 배울 수 없습니다.
++Failed to learn skill, you do not satisfy the skill requirement.	선행 스킬 조건이 맞지 않아 스킬을 배울 수 없습니다.
++Failed to learn skill, you do not satisfy the ability requirement.	능력치 조건이 맞지 않아 스킬을 배울 수 없습니다.
++Failed to learn skill, you have too many skills.	스킬을 더 이상 배울 수 없습니다.
++Failed to learn skill, invalid skill.	배울 수 없는 스킬입니다.
++Failed to learn skill, not enough skill points.	스킬 포인트가 부족하여 스킬을 배울 수 없습니다.
++Failed to level up skill.	스킬 레벨을 올리지 못했습니다.
++Failed to level up skill, you do not satisfy the job requirement.	직업 조건이 맞지 않아 스킬 레벨을 올릴 수 없습니다.
++Failed to level up skill, you do not satisfy the skill requirement.	선행 스킬 조건이 맞지 않아 스킬 레벨을 올릴 수 없습니다.
++Failed to level up skill, you do not satisfy the ability requirement.	능력치 조건이 맞지 않아 스킬 레벨을 올릴 수 없습니다.
++Failed to level up skill, not enough money.	줄리가 부족하여 스킬 레벨을 올릴 수 없습니다.
++Failed to level up skill, not enough skill points.	스킬 포인트가 부족하여 스킬 레벨을 올릴 수 없습니다.
++You cannot use this union store.	이 조합 상점은 이용할 수 없습니다.
++You do not have enough Union Points.	조합 포인트가 부족합니다.
++You do not have enough Union Points for this transaction.	거래에 필요한 조합 포인트가 부족합니다.
++You do not have enough Zuly for this transaction.	거래에 필요한 줄리가 부족합니다.
++Store transation failed with error {}	상점 거래에 실패했습니다. (오류: {})
++{} accepted your party invite.	{}님이 파티 초대를 수락했습니다.
++{} rejected your party invite.	{}님이 파티 초대를 거절했습니다.
++{} has joined the party.	{}님이 파티에 참가했습니다.
++{} has left the party.	{}님이 파티를 떠났습니다.
++{} is now leader of the party.	{}님이 파티장이 되었습니다.
++{} has disconnected.	{}님의 접속이 끊어졌습니다.
++{} has been kicked from the party.	{}님이 파티에서 추방되었습니다.
++You have left the party.	파티를 떠났습니다.
++Party rules have changed.	파티 규칙이 변경되었습니다.
++Experience points sharing: {}.	경험치 분배: {}.
++Item sharing: {}.	아이템 분배: {}.
++Equal Share	균등 분배
++Distributed by Level	레벨별 분배
++Equal Loot Distribution	아이템 균등 분배
++Acquisition Order	습득 순서
++Transaction failed.	거래에 실패했습니다.
++Transaction failed. Item has sold out.	거래에 실패했습니다. 이미 팔린 아이템입니다.
++Transaction failed. Item is no longer wanted.	거래에 실패했습니다. 더 이상 구매하지 않는 아이템입니다.
++You have {} {}x {} for {} Zuly.	{2} {1}개를 {3} 줄리에 {0}했습니다.
++You have {} {} for {} Zuly.	{1}을(를) {2} 줄리에 {0}했습니다.
++purchased	구매
++sold	판매
++Clan grade upgraded successfully.	클랜 등급이 올랐습니다.
++You are not in a clan.	가입한 클랜이 없습니다.
++Only the clan master can upgrade the clan grade.	클랜 마스터만 클랜 등급을 올릴 수 있습니다.
++That NPC cannot upgrade your clan grade.	이 NPC는 클랜 등급을 올려 줄 수 없습니다.
++You are too far away from the clan NPC.	클랜 NPC와 너무 멀리 떨어져 있습니다.
++Your clan is already at the maximum grade.	클랜이 이미 최고 등급입니다.
++Your clan does not have enough clan points.	클랜 포인트가 부족합니다.
++Crafting successful!	제조에 성공했습니다!
++Crafting failed.	제조에 실패했습니다.
++Crafting failed: invalid condition.	제조 실패: 조건이 맞지 않습니다.
++Crafting failed: missing materials.	제조 실패: 재료가 부족합니다.
++Crafting failed: invalid item.	제조 실패: 제조할 수 없는 아이템입니다.
++Crafting failed: insufficient skill level.	제조 실패: 스킬 레벨이 부족합니다.
++Crafting failed: insufficient MP.	제조 실패: MP가 부족합니다.
++Upgrade successful!	제련에 성공했습니다!
++Upgrade failed!	제련에 실패했습니다!
++Disassembly complete!	분해를 완료했습니다!
++[Union Shop]	[조합 상점]
++Cannot cast in current state.	지금 상태에서는 사용할 수 없습니다.
++Waiting...	기다리는 중...
++Invalid target	잘못된 대상입니다
++Event Dialog	이벤트
++Unknown Item	알 수 없는 아이템
++Unknown Item\nItem Type: {} Item ID: {}	알 수 없는 아이템\n종류: {} 번호: {}
++Unknown Skill\nSkill ID: {}	알 수 없는 스킬\n번호: {}
++??? [Skill ID: {}]	??? [스킬 번호: {}]
++Brave	용기
++Wisdom	지혜
++Faith	신념
++Justice	정의
++Liberty	자유
++Garnet	가넷
++Amethyst	자수정
++Aquamarine	아쿠아마린
++Diamond	다이아몬드
++Emerald	에메랄드
++Pearl	진주
++Rubi	루비
++Peridot	페리도트
++Sapphire	사파이어
++Opal	오팔
++Topaz	토파즈
++Turquoise	터키석
++Male	남자
++Female	여자
++Error: {}	오류: {}
++Increases maximum HP	최대 HP 증가
++Increases defense	방어력 증가
++Increases carry weight	소지량 증가
++Increases move speed	이동속도 증가
++Increases avoid	회피력 증가
++Increases maximum MP	최대 MP 증가
++Increases magic resistance	마법저항 증가
++Increases hit	명중력 증가
++Increases critical rate	크리티컬 확률 증가
++Affects quest rewards and some loot-related formulas	퀘스트 보상과 일부 전리품 계산에 영향
++Used by quest reward calculations and some loot/drop logic	퀘스트 보상 및 일부 드랍 계산에 사용
++Does not currently increase the combat stats shown on this panel	이 창에 표시된 전투 능력치는 올리지 않음
++Improves many skill damage formulas	여러 스킬의 피해 계산에 영향
++Increases Attack power for :	공격력이 증가하는 무기:
++Improves attack scaling for:	공격 계수가 오르는 무기:
++One-handed weapons	한손무기
++Two-handed weapons	양손무기
++Dual swords	이도류
++Launchers	발사기
++Unarmed attacks	맨손 공격
++Katars	카타르
++Magic staves	마법 지팡이
++Magic wands	마법 봉
++Bows and crossbows	활과 석궁
++Bows	활
++Crossbows	석궁
++Guns	총
++- {}	- {}
++Required Points: {}	필요 포인트: {}
++Penalty	페널티
++Junior	주니어
++Senior	시니어
++Veteran	랜더
++Commander	커맨더
++Deputy Master	서브마스터
++Master	마스터
++Level: {}	레벨: {}
++Job: {}	직업: {}
++Deleted in {}m {}s	{}분 {}초 뒤 삭제
++Clan Invite	클랜 초대
++{} has invited you to join clan "{}" (Lv.{})	{}님이 "{}" 클랜(Lv.{})에 초대했습니다
++Accept	수락
++Reject	거절
++Clan Grade	클랜 등급
++Save	저장
++Cancel	취소
++No target selected.	선택한 대상이 없습니다.
++You cannot invite yourself.	자기 자신은 초대할 수 없습니다.
++Invalid selected target.	초대할 수 없는 대상입니다.
++Target must be a character.	캐릭터만 초대할 수 있습니다.
++No members available.	표시할 클랜원이 없습니다.
++Status	상태
++Name	이름
++Rank	직위
++Class	직업
++LVL	레벨
++Job {}	직업 {}
++Online	접속
++Offline	미접속
++You cannot expel yourself.	자기 자신은 추방할 수 없습니다.
++You cannot expel the clan master.	클랜 마스터는 추방할 수 없습니다.
++Select a member first.	먼저 클랜원을 선택하세요.
++You cannot promote yourself.	자기 자신은 승급시킬 수 없습니다.
++Only clan master and deputy master can promote members.	마스터와 서브마스터만 클랜원을 승급시킬 수 있습니다.
++You can only promote members below your rank.	자신보다 직위가 낮은 클랜원만 승급시킬 수 있습니다.
++You cannot promote a member to your rank.	자신과 같은 직위로는 승급시킬 수 없습니다.
++Selected member cannot be promoted.	선택한 클랜원은 승급시킬 수 없습니다.
++Selected member is no longer in this clan.	선택한 클랜원은 이미 클랜을 떠났습니다.
++You cannot demote yourself.	자기 자신은 강등할 수 없습니다.
++Only clan master and deputy master can demote members.	마스터와 서브마스터만 클랜원을 강등할 수 있습니다.
++You can only demote members below your rank.	자신보다 직위가 낮은 클랜원만 강등할 수 있습니다.
++Selected member is already at the lowest rank.	선택한 클랜원은 이미 가장 낮은 직위입니다.
++Selected member cannot be demoted.	선택한 클랜원은 강등할 수 없습니다.
++Members: {} / {}	클랜원: {} / {}
++Expel	추방
++Demote	강등
++Promote	승급
++Invite	초대
++Leave	탈퇴
++Clan master can only leave when they are the last member.	클랜 마스터는 마지막 클랜원일 때만 탈퇴할 수 있습니다.
++Leave clan?	클랜에서 탈퇴할까요?
++Expel {}?	{}님을 추방할까요?
++Promote {} to {}?	{}님을 {}(으)로 승급시킬까요?
++Demote {} to {}?	{}님을 {}(으)로 강등할까요?
++Confirm	확인
++Clan	클랜
++Clan Info	클랜 정보
++Members	클랜원
++Mailbox and chatrooms are not implemented yet.	우편함과 채팅방은 아직 구현되지 않았습니다.
++Refused	거절됨
++Deleted	삭제됨
++Friend	친구
++Friend {}	친구 {}
++You	나
++{} wants to add you as a friend.	{}님이 친구 등록을 요청했습니다.
++Remove {} from your friend list?	{}님을 친구 목록에서 삭제할까요?
++To:{}({})	받는 사람: {}({})
++Face	얼굴
++Head	머리
++Body	몸
++Hands	손
++Feet	발
++Back	등
++Jewellery	장신구
++Weapon	무기
++Sub Weapon	보조무기
++SubWeapon	보조무기
++Consumable	소비
++Gem	보석
++Material	재료
++Quest	퀘스트
++Vehicle	탈것
++Other	기타
++Class #{}	종류 #{}
++No material is required for this slot.	이 칸에는 재료가 필요 없습니다.
++Invalid inventory item.	사용할 수 없는 아이템입니다.
++Wrong material for this slot.	이 칸에 맞지 않는 재료입니다.
++Not enough quantity for this material.	재료 수량이 부족합니다.
++Insert required materials.	필요한 재료를 넣으세요.
++You don't have a crafting skill.	제조 스킬이 없습니다.
++You don't have an upgrade skill.	제련 스킬이 없습니다.
++You don't have a disassembly skill.	분해 스킬이 없습니다.
++Cannot resolve upgrade requirements for this item.	이 아이템의 제련 재료를 확인할 수 없습니다.
++Cannot refine this item: missing upgrade requirement data.	제련 재료 정보가 없어 제련할 수 없는 아이템입니다.
++Refining failed: insufficient MP.	제련 실패: MP가 부족합니다.
++Refining failed: insufficient money.	제련 실패: 줄리가 부족합니다.
++Place an equipment item to upgrade.	제련할 장비를 올려놓으세요.
++Disassembly failed: insufficient money.	분해 실패: 줄리가 부족합니다.
++That item can't be disassembled.	분해할 수 없는 아이템입니다.
++Place an item to disassemble.	분해할 아이템을 올려놓으세요.
++Create Clan	클랜 창설
++Clan Name	클랜 이름
++Slogan	슬로건
++Create	만들기
++Cart	카트
++Castle Gear	캐슬기어
++Equip	착용
++Unequip	해제
++Use	사용
++Drop	버리기
++Item Browser	아이템 검색
++Search:	검색:
++Type:	종류:
++All	전체
++ALL	전체
++Matches: {}	결과: {}
++Quantity:	수량:
++Socket:	소켓:
++Gem:	보석:
++Grade:	등급:
++Type	종류
++ID	번호
++Action	동작
++Give	받기
++Sent: {}	전송: {}
++Failed: not connected	실패: 접속되어 있지 않습니다
++Union Points: {}	조합 포인트: {}
++Buy Price: {}	구매 가격: {}
++Sell Value: {}	판매 가격: {}
++Price: {}	가격: {}
++EXP Distribution:	경험치 분배:
++Item Earning Priority:	아이템 획득 방식:
++HP Gauge (Members)	파티원 HP 표시
++{} has invited you to {} a party.	{}님이 {} 초대했습니다.
++create	파티를 만들자고
++join	파티에
++Party	파티
++Party Level: {}	파티 레벨: {}
++Entrust as Leader	파티장 위임
++Kick Member	파티원 추방
++Leave Party	파티 탈퇴
++Party Options	파티 설정
++Are you sure you want to buy {} for {} Zuly?	{}을(를) {} 줄리에 구매할까요?
++This shop slot is no longer available.	더 이상 판매하지 않는 칸입니다.
++Not enough Zuly.	줄리가 부족합니다.
++Not enough inventory space.	인벤토리 공간이 부족합니다.
++Buy {} x{} for {} Zuly?	{} {}개를 {} 줄리에 구매할까요?
++Player Shop Setup	개인상점 설정
++Open	영업 중
++Closed	닫힘
++Shop status: {}	상점 상태: {}
++Title: {}	제목: {}
++Title:	제목:
++Inventory	인벤토리
++Select items to add to the shop.	상점에 올릴 아이템을 고르세요.
++Add	추가
++Shop Listings	판매 목록
++Selected slots: {}/{}	선택한 칸: {}/{}
++Qty	수량
++Price	가격
++Remove	삭제
++Open Shop	상점 열기
++Shop must have at least one listing.	판매할 아이템을 하나 이상 올리세요.
++Inventory slot {} is now empty.	인벤토리 {} 칸이 비어 있습니다.
++Invalid quantity for {} (max {}).	{}의 수량이 잘못되었습니다. (최대 {})
++Price for {} must be non-negative.	{}의 가격은 0 이상이어야 합니다.
++Shop open request sent.	상점 열기를 요청했습니다.
++Failed to send shop open request.	상점 열기 요청을 보내지 못했습니다.
++Close Shop	상점 닫기
++Shop close request sent.	상점 닫기를 요청했습니다.
++Failed to send shop close request.	상점 닫기 요청을 보내지 못했습니다.
++Close Window	창 닫기
++Settings	설정
++Sound	소리
++Language	언어
++Language:	언어:
++Shortcut: F11 (works on every screen)	단축키: F11 (모든 화면에서 사용 가능)
++Sound:	소리:
++Enabled	켜기
++Global Volume:	전체 음량:
++Background Music:	배경음악:
++Player Footsteps:	내 발소리:
++Other Footsteps:	다른 발소리:
++Player Combat:	내 전투음:
++Other Combat:	다른 전투음:
++NPC Sounds:	NPC 소리:
++Interface Sounds:	인터페이스 소리:
++At max level	최고 레벨입니다
++Not enough skill points	스킬 포인트가 부족합니다
++Job requirement not met	직업 조건이 맞지 않습니다
++Skill requirement not met	선행 스킬 조건이 맞지 않습니다
++Ability requirement not met	능력치 조건이 맞지 않습니다
++Skill Tree	스킬트리
++Up	레벨 올리기
++{}\n\nTime Remaining: {} seconds	{}\n\n남은 시간: {}초
++
++# Runtime prompts and window labels
++Chat history and open dialogs update when you switch languages.	언어를 바꾸면 채팅 기록과 열린 대화창도 함께 바뀝니다.
++Started quest "{}".	퀘스트 시작: {}
++Started quest "{}"	퀘스트 시작: {}
++Completed quest "{}".	퀘스트 완료: {}
++Unknown error creating character	캐릭터를 만드는 중 알 수 없는 오류가 발생했습니다.
++Character name already exists	이미 사용 중인 캐릭터 이름입니다.
++Cannot create more characters	캐릭터를 더 만들 수 없습니다.
++Invalid value	잘못된 값입니다.
++You have been kicked from the clan	클랜에서 추방되었습니다.
++Your clan has been disbanded	클랜이 해체되었습니다.
++Bank	창고
++{}'s {}	{}님의 {}
++Character Create	캐릭터 생성
++Character Select	캐릭터 선택
++Character Info	캐릭터 정보
++Required Points:	필요 포인트:
++Chat Box	채팅창
++Community	커뮤니티
++Add Friend	친구 추가
++Private Chat {}	개인 대화 {}
++Manufacture	제조
++Upgrade Equipment	장비 제련
++Disassemble	분해
++Game Menu	게임 메뉴
++Hot Bar	단축창
++Failed: cannot encode item type {}	실패: 아이템 종류 {}을(를) 처리할 수 없습니다.
++Login	로그인
++Minimap	미니맵
++NPC Store	NPC 상점
++NPC Transaction	NPC 거래
++{} UP	{} 상승
++Party Invite	파티 초대
++Personal Store	개인 상점
++Player Info	캐릭터 정보
++My Shop	내 상점
++Quest List	퀘스트 목록
++Respawn	부활
++Selected Target	선택한 대상
++Select Server	서버 선택
++No current skill data	현재 스킬 정보가 없습니다.
++Invalid skill slot	잘못된 스킬 칸입니다.
++Skills	스킬
++{} (Lv: {})	{} (레벨: {})
++UP	상승
++NO	불가
++Player Status Effects	상태 효과
++Player Summon Gauge	소환 게이지
++Conversation Dialog	대화
++Unresolved manufacture material requirement {} #{}	제조 재료 정보를 찾을 수 없습니다: {} #{}
++Unknown {} #{}	알 수 없는 {} #{}
++# Common ability identifiers in system events
++Strength	근력
++Dexterity	민첩
++Intelligence	지능
++Concentration	집중력
++Charm	매력
++Sense	감각
++Attack	공격력
++Defence	방어력
++Defense	방어력
++AttackSpeed	공격 속도
++MoveSpeed	이동 속도
++MagicResistance	마법 저항력
++Critical	치명타
++Avoid	회피력
++Hit	명중력
++MaxHealth	최대 체력
++MaxMana	최대 마나
++Health	체력
++Mana	마나
++SkillPoints	스킬 포인트
++StatPoints	능력치 포인트
++Experience	경험치
++Level	레벨
++Money	소지금
++Zuly	줄리
++
++# Session recovery and character creation
++Could not create the character. Please try again.	캐릭터를 만들지 못했습니다. 다시 시도해 주세요.
++Could not delete the character. Please try again.	캐릭터를 삭제하지 못했습니다. 다시 시도해 주세요.
++Could not finish entering the game. Please log in again.	게임 입장을 마치지 못했습니다. 다시 로그인해 주세요.
++Lost connection to the game server. Please log in again.	게임 서버와 연결이 끊어졌습니다. 다시 로그인해 주세요.
++The game server is not responding. Please log in again.	게임 서버가 응답하지 않습니다. 다시 로그인해 주세요.
++The login server is not responding. Please try again.	로그인 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.
++The server did not respond to creating the character. Please try again.	캐릭터 생성 응답이 없습니다. 캐릭터 목록을 확인한 뒤 다시 시도해 주세요.
++The world server is not responding. Please try again.	월드 서버가 응답하지 않습니다. 잠시 후 다시 시도해 주세요.
++This character name is already in use.	이미 사용 중인 캐릭터 이름입니다.
++This character name or appearance is not allowed.	사용할 수 없는 캐릭터 이름이나 외모입니다.
++You cannot create any more characters.	캐릭터를 더 이상 만들 수 없습니다.
++Names need 4 to 20 characters, or 2 to 20 with Korean letters.	이름은 한글을 넣으면 2~20자, 영문과 숫자만 쓰면 4~20자로 지어 주세요.
++Names need complete Korean syllables.	ㄱ, ㅏ처럼 완성되지 않은 글자는 이름에 쓸 수 없습니다.
++Names can only have Korean, English letters, digits, _ and -.	이름에는 한글, 영문, 숫자, _, -만 쓸 수 있습니다. 띄어쓰기는 안 됩니다.
++This name cannot be used.	쓸 수 없는 이름입니다. 다른 이름을 지어 주세요.
++Could not connect to the login server. Please try again.	로그인 서버에 연결할 수 없습니다. 다시 시도해 주세요.
++Login failed. Please try again.	로그인에 실패했습니다. 다시 시도해 주세요.
++This account does not exist.	존재하지 않는 계정입니다.
++The password is incorrect.	비밀번호가 올바르지 않습니다.
++This account is already logged in. Please wait a minute and try again.	이미 로그인 중인 계정입니다. 1분 뒤 다시 시도해 주세요.
++Could not join the channel. Please try again.	채널에 입장할 수 없습니다. 다시 시도해 주세요.
++Lost connection to the world server. Please log in again.	월드 서버와 연결이 끊겼습니다. 다시 로그인해 주세요.
++Could not enter the game with this character. Please log in again.	이 캐릭터로 입장할 수 없습니다. 다시 로그인해 주세요.
++Could not connect to the world server. Please try again.	월드 서버에 연결할 수 없습니다. 다시 시도해 주세요.
+diff --git a/src/localization/mod.rs b/src/localization/mod.rs
+new file mode 100644
+index 0000000..9b6db0b
+--- /dev/null
++++ b/src/localization/mod.rs
+@@ -0,0 +1,819 @@
++//! Runtime language switching between the original English and the official Korean game text.
++//!
++//! * Game data (items, skills, npcs, quests, conversations, ...) comes from the language columns
++//!   which are already part of the original STL / LTB files, both languages are kept loaded.
++//! * Text hard coded in this client is translated when it is displayed, using ko.tsv.
++//! * Text painted into the ui textures is replaced by swapping in textures from LANG/KO.
++
++mod free_chat;
++
++use std::{
++    borrow::Cow,
++    collections::HashMap,
++    path::{Path, PathBuf},
++    sync::{
++        atomic::{AtomicU8, Ordering},
++        Arc, OnceLock, RwLock,
++    },
++};
++
++use bevy::{
++    asset::LoadState,
++    prelude::{
++        AssetServer, Assets, Handle, Image, Input, KeyCode, Query, Res, ResMut, Resource, Without,
++    },
++};
++use bevy_egui::{egui, EguiContexts};
++use regex::Regex;
++
++use rose_data::{
++    ClientStrings, ItemDatabase, JobClassDatabase, NpcDatabase, NpcDatabaseOptions, QuestDatabase,
++    SkillDatabase, StatusEffectDatabase, StringDatabase, ZoneList,
++};
++use rose_file_readers::{LtbFile, VirtualFilesystem};
++use rose_game_common::components::{DroppedItem, ItemDrop, Npc};
++
++use crate::{
++    components::ClientEntityName,
++    resources::{GameData, UiResources},
++};
++
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++#[repr(u8)]
++pub enum Language {
++    #[default]
++    English = 0,
++    Korean = 1,
++}
++
++impl Language {
++    pub const ALL: [Language; 2] = [Language::English, Language::Korean];
++
++    pub fn from_code(code: &str) -> Self {
++        match code.trim().to_ascii_lowercase().as_str() {
++            "ko" | "kr" | "ko-kr" | "korean" | "한국어" => Language::Korean,
++            _ => Language::English,
++        }
++    }
++
++    pub fn code(self) -> &'static str {
++        match self {
++            Language::English => "en",
++            Language::Korean => "ko",
++        }
++    }
++
++    pub fn native_name(self) -> &'static str {
++        match self {
++            Language::English => "English",
++            Language::Korean => "한국어",
++        }
++    }
++
++    pub fn toggled(self) -> Self {
++        match self {
++            Language::English => Language::Korean,
++            Language::Korean => Language::English,
++        }
++    }
++
++    /// Language column in STL files
++    pub fn stl_index(self) -> usize {
++        match self {
++            Language::Korean => 0,
++            Language::English => 1,
++        }
++    }
++
++    /// Language column in LTB files, column 0 is the row key
++    fn ltb_column(self) -> usize {
++        self.stl_index() + 1
++    }
++}
++
++static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(Language::English as u8);
++
++pub fn current_language() -> Language {
++    if CURRENT_LANGUAGE.load(Ordering::Relaxed) == Language::Korean as u8 {
++        Language::Korean
++    } else {
++        Language::English
++    }
++}
++
++/// Request a language, hard coded text changes immediately and apply_language_system
++/// updates everything else within the same frame.
++pub fn set_language(language: Language) {
++    CURRENT_LANGUAGE.store(language as u8, Ordering::Relaxed);
++}
++
++/// Only use the large STL/LTB index in contexts known to contain game text.
++/// A global lookup here would turn a player named "Apple" into an item name.
++#[derive(Default)]
++struct GameText {
++    to_korean: HashMap<String, String>,
++    to_english: HashMap<String, String>,
++}
++
++impl GameText {
++    fn add(&mut self, en: &str, ko: &str) {
++        let (en, ko) = (en.trim(), ko.trim());
++        if en.is_empty() || ko.is_empty() || en == ko || !en.chars().any(char::is_alphabetic) {
++            return;
++        }
++        self.to_korean.entry(en.into()).or_insert_with(|| ko.into());
++        self.to_english.entry(ko.into()).or_insert_with(|| en.into());
++    }
++
++    fn get(&self, source: &str, language: Language) -> Option<String> {
++        let map = match language {
++            Language::Korean => &self.to_korean,
++            Language::English => &self.to_english,
++        };
++        map.get(source.trim()).cloned()
++    }
++}
++
++// Each entry lists the argument(s) originating in game tables, never player names.
++fn game_argument(template: &str, i: usize) -> bool {
++    match template {
++        "You have earned {}." | "You have succeeded in hunting {}"
++        | "Started quest \"{}\"." | "Started quest \"{}\"" | "Completed quest \"{}\"."
++        | "Are you sure you want to buy {} for {} Zuly?" | "Buy {} x{} for {} Zuly?"
++        | "Invalid quantity for {} (max {})." | "Price for {} must be non-negative."
++        | "Ability {} has {} by {}." | "Ability {} has been changed to {}."
++        | "Job: {}" | "{}\n\nTime Remaining: {} seconds" => i == 0,
++        "{} has earned {}." | "You have {} {} for {} Zuly." => i == 1,
++        "You have {} {}x {} for {} Zuly." => i == 2,
++        _ => false,
++    }
++}
++
++fn protected_argument(template: &str, i: usize) -> bool {
++    match template {
++        "{} has invited you to join clan \"{}\" (Lv.{})" | "To:{}({})" | "Title: {}"
++        | "Private Chat {}" | "{}'s {}" => true,
++        "Expel {}?" | "Promote {} to {}?" | "Demote {} to {}?" | "Friend {}"
++        | "Remove {} from your friend list?" => i == 0,
++        _ => i == 0 && template.starts_with("{} ") && !game_argument(template, i),
++    }
++}
++
++struct Template {
++    source: String,
++    regex: Regex,
++    literal_length: usize,
++    translation: String,
++}
++
++struct Dictionary {
++    exact: HashMap<String, String>,
++    templates: Vec<Template>,
++    /// Exact translations collected from the original game data
++    game_text: RwLock<GameText>,
++    cache: RwLock<HashMap<String, Option<Arc<str>>>>,
++}
++
++const MAX_CACHE_ENTRIES: usize = 4096;
++
++fn dictionary() -> &'static Dictionary {
++    static DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
++    DICTIONARY.get_or_init(|| Dictionary::parse(include_str!("ko.tsv")))
++}
++
++impl Dictionary {
++    fn parse(source: &str) -> Self {
++        let mut exact = HashMap::new();
++        let mut templates = Vec::new();
++
++        for line in source.lines() {
++            if line.is_empty() || line.starts_with('#') {
++                continue;
++            }
++            let Some((english, korean)) = line.split_once('\t') else {
++                continue;
++            };
++            let english = english.replace("\\n", "\n");
++            let korean = korean.replace("\\n", "\n");
++
++            if english.contains("{}") {
++                let literals: Vec<&str> = english.split("{}").collect();
++                let pattern = literals
++                    .iter()
++                    .map(|literal| regex::escape(literal))
++                    .collect::<Vec<_>>()
++                    .join("(.+?)");
++                templates.push(Template {
++                    source: english.clone(),
++                    regex: Regex::new(&format!("^(?s:{})$", pattern))
++                        .expect("Invalid translation template"),
++                    literal_length: literals.iter().map(|literal| literal.len()).sum(),
++                    translation: korean,
++                });
++            } else {
++                exact.insert(english, korean);
++            }
++        }
++
++        // Prefer the most specific template
++        templates.sort_by_key(|template| std::cmp::Reverse(template.literal_length));
++
++        Self {
++            exact,
++            templates,
++            game_text: RwLock::default(),
++            cache: RwLock::default(),
++        }
++    }
++
++    fn lookup(&self, text: &str) -> Option<String> {
++        self.localized(text, Language::Korean, false)
++    }
++
++    fn localized(&self, text: &str, target: Language, game_context: bool) -> Option<String> {
++        if target == Language::Korean {
++            if let Some(translated) = self.exact.get(text) {
++                return Some(translated.clone());
++            }
++        }
++        if game_context {
++            if let Some(translated) = self.game_text.read().unwrap().get(text, target) {
++                return Some(translated);
++            }
++        }
++        self.templates.iter().find_map(|template| {
++            let captures = template.regex.captures(text)?;
++            let mut changed = false;
++            let arguments: Vec<String> = captures.iter().skip(1).enumerate().map(|(i, capture)| {
++                let argument = capture.map_or("", |capture| capture.as_str());
++                if protected_argument(&template.source, i) {
++                    return argument.to_owned();
++                }
++                // Mixed strings (English event syntax + Korean data names) occur when
++                // collecting rewards in Korean. Restore just the data slots, not the whole line.
++                if game_argument(&template.source, i) {
++                    if let Some(value) = self.game_text.read().unwrap().get(argument, target) {
++                        changed = true;
++                        return value;
++                    }
++                }
++                if target == Language::Korean {
++                    if let Some(value) = self.exact.get(argument) {
++                        return value.clone();
++                    }
++                }
++                argument.to_owned()
++            }).collect();
++            match target {
++                Language::Korean => Some(expand_template(&template.translation, &arguments)),
++                Language::English if changed => Some(expand_template(&template.source, &arguments)),
++                Language::English => None,
++            }
++        })
++    }
++
++    fn lookup_cached(&self, text: &str) -> Option<Arc<str>> {
++        if let Some(cached) = self.cache.read().unwrap().get(text) {
++            return cached.clone();
++        }
++
++        let translated: Option<Arc<str>> = self.lookup(text).map(Into::into);
++        let mut cache = self.cache.write().unwrap();
++        if cache.len() >= MAX_CACHE_ENTRIES {
++            cache.clear();
++        }
++        cache.insert(text.to_string(), translated.clone());
++        translated
++    }
++}
++
++fn expand_template(template: &str, arguments: &[String]) -> String {
++    let mut result = String::with_capacity(template.len() + 32);
++    let mut next_argument = 0;
++    let mut remaining = template;
++
++    while let Some(start) = remaining.find('{') {
++        result.push_str(&remaining[..start]);
++        let after = &remaining[start + 1..];
++        let Some(end) = after.find('}') else {
++            result.push_str(&remaining[start..]);
++            return result;
++        };
++
++        let index = if end == 0 {
++            next_argument += 1;
++            Some(next_argument - 1)
++        } else {
++            after[..end].parse::<usize>().ok()
++        };
++        if let Some(argument) = index.and_then(|index| arguments.get(index)) {
++            result.push_str(argument);
++        }
++        remaining = &after[end + 1..];
++    }
++
++    result.push_str(remaining);
++    result
++}
++
++/// Translate displayed text to the current language, None when there is nothing to translate.
++pub fn translate(text: &str) -> Option<String> {
++    if current_language() != Language::Korean || !text.bytes().any(|b| b.is_ascii_alphabetic()) {
++        return None;
++    }
++
++    dictionary()
++        .lookup_cached(text)
++        .map(|translated| translated.to_string())
++}
++
++pub fn tr(text: &str) -> Cow<'_, str> {
++    translate(text).map_or(Cow::Borrowed(text), Cow::Owned)
++}
++
++/// Retain system events as received. Only game and system text may use the bilingual index.
++pub fn system_text(source: &str) -> Cow<'_, str> {
++    dictionary().localized(source, current_language(), true)
++        .map_or(Cow::Borrowed(source), Cow::Owned)
++}
++
++/// Formatted game prompts must switch even after their originating window closes.
++pub fn remember_prompt(english: &str, korean: &str) {
++    dictionary().game_text.write().unwrap().add(english, korean);
++}
++
++pub fn npc_text(source: &str) -> Cow<'_, str> {
++    system_text(source)
++}
++
++pub fn chat_revision() -> (Language, u64) {
++    (current_language(), free_chat::revision())
++}
++
++/// Only the message body reaches the optional translator. Never translate slash commands,
++/// recipient prefixes, or the local editor buffer. The server always gets original text.
++pub fn player_text(source: &str) -> Cow<'_, str> {
++    let body = source.trim_start();
++    if body.is_empty() || body.starts_with(['/', '@', '\\']) {
++        return Cow::Borrowed(source);
++    }
++    let content = body.strip_prefix(['!', '#', '&', '~']).unwrap_or(body).trim();
++    if content.is_empty() || content.starts_with(['/', '@', '\\']) {
++        return Cow::Borrowed(source);
++    }
++    match free_chat::translate(content, current_language()) {
++        Some(value) if !value.trim().is_empty() && value != content => {
++            let start = source.len() - source.trim_start().len()
++                + body.len() - body.strip_prefix(['!', '#', '&', '~']).unwrap_or(body).trim_start().len();
++            Cow::Owned(format!("{}{}{}", &source[..start], value, &source[start + content.len()..]))
++        }
++        _ => Cow::Borrowed(source),
++    }
++}
++
++/// Conversation text in the current language, falls back to English when it has no translation.
++pub fn get_ltb_string(ltb: &LtbFile, row: usize) -> Option<String> {
++    let language = current_language();
++    ltb.get_string(row, language.ltb_column())
++        .filter(|text| !text.trim().is_empty())
++        .or_else(|| ltb.get_string(row, language.toggled().ltb_column()))
++}
++
++/// The parts of GameData which contain text.
++pub struct LocalizedData {
++    pub string_database: Arc<StringDatabase>,
++    pub client_strings: Arc<ClientStrings>,
++    pub items: Arc<ItemDatabase>,
++    pub npcs: Arc<NpcDatabase>,
++    pub skills: Arc<SkillDatabase>,
++    pub job_class: Arc<JobClassDatabase>,
++    pub quests: Arc<QuestDatabase>,
++    pub status_effects: Arc<StatusEffectDatabase>,
++    pub zone_list: Arc<ZoneList>,
++}
++
++impl LocalizedData {
++    pub fn load(vfs: &VirtualFilesystem, language: Language) -> Result<Self, anyhow::Error> {
++        let string_database =
++            rose_data_irose::get_string_database(vfs, language.stl_index())?;
++
++        Ok(Self {
++            client_strings: rose_data_irose::get_client_strings(string_database.clone())?,
++            items: Arc::new(rose_data_irose::get_item_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            npcs: Arc::new(rose_data_irose::get_npc_database(
++                vfs,
++                string_database.clone(),
++                &NpcDatabaseOptions {
++                    load_frame_data: false,
++                },
++            )?),
++            skills: Arc::new(rose_data_irose::get_skill_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            job_class: Arc::new(rose_data_irose::get_job_class_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            quests: Arc::new(rose_data_irose::get_quest_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            status_effects: Arc::new(rose_data_irose::get_status_effect_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            zone_list: Arc::new(rose_data_irose::get_zone_list(
++                vfs,
++                string_database.clone(),
++            )?),
++            string_database,
++        })
++    }
++}
++
++/// Add exact translations for text which is sent by the server or built from data names.
++pub fn load_game_text(vfs: &VirtualFilesystem, english: &StringDatabase, korean: &StringDatabase) {
++    let mut game_text = dictionary().game_text.write().unwrap();
++    *game_text = GameText::default();
++
++    for path in [
++        "3DDATA/AI/ULNGTB_AI.LTB",
++        "3DDATA/QUESTDATA/ULNGTB_QST.LTB",
++    ] {
++        match vfs.read_file::<LtbFile, _>(path) {
++            Ok(ltb) => {
++                for row in 0..ltb.rows {
++                    if let (Some(english), Some(korean)) = (
++                        ltb.get_string(row, Language::English.ltb_column()),
++                        ltb.get_string(row, Language::Korean.ltb_column()),
++                    ) {
++                        game_text.add(&english, &korean);
++                    }
++                }
++            }
++            Err(error) => log::warn!("Failed to load translations from {}: {}", path, error),
++        }
++    }
++
++    // Index tables by the stable STL keys, not by row order. The client already owns
++    // both databases. No original game data is written out or included in the build.
++    let mut add_table = |en: &rose_file_readers::StlFile, ko: &rose_file_readers::StlFile| {
++        let (a, b) = (english.language, korean.language);
++        for key in en.keys() {
++            for (left, right) in [
++                (en.get_text_string(a, key), ko.get_text_string(b, key)),
++                (en.get_comment_string(a, key), ko.get_comment_string(b, key)),
++                (en.get_quest1_string(a, key), ko.get_quest1_string(b, key)),
++                (en.get_quest2_string(a, key), ko.get_quest2_string(b, key)),
++            ] {
++                if let (Some(left), Some(right)) = (left, right) {
++                    game_text.add(left, right);
++                }
++            }
++        }
++    };
++    for (kind, table) in english.item.iter() {
++        add_table(table, &korean.item[kind]);
++    }
++    for (en, ko) in [
++        (&english.quest, &korean.quest),
++        (&english.npc, &korean.npc),
++        (&english.ability, &korean.ability),
++        (&english.skill, &korean.skill),
++        (&english.client_strings, &korean.client_strings),
++        (&english.status_effect, &korean.status_effect),
++        (&english.npc_store_tabs, &korean.npc_store_tabs),
++        (&english.job, &korean.job),
++        (&english.job_class, &korean.job_class),
++        (&english.item_class, &korean.item_class),
++        (&english.item_prefix, &korean.item_prefix),
++        (&english.zone, &korean.zone),
++        (&english.planet, &korean.planet),
++        (&english.union, &korean.union),
++        (&english.clan, &korean.clan),
++        (&english.skill_target, &korean.skill_target),
++        (&english.skill_type, &korean.skill_type),
++    ] {
++        add_table(en, ko);
++    }
++    drop(game_text);
++
++    dictionary().cache.write().unwrap().clear();
++}
++
++struct LocalizedTexture {
++    target: Handle<Image>,
++    korean_handle: Handle<Image>,
++    images: Option<[Image; 2]>,
++    shown: Language,
++}
++
++#[derive(Resource)]
++pub struct LocalizationState {
++    pub config_path: Option<PathBuf>,
++    pub data: [LocalizedData; 2],
++    applied: Language,
++    textures: Option<Vec<LocalizedTexture>>,
++}
++
++impl LocalizationState {
++    pub fn new(config_path: Option<PathBuf>, data: [LocalizedData; 2], applied: Language) -> Self {
++        Self {
++            config_path,
++            data,
++            applied,
++            textures: None,
++        }
++    }
++}
++
++/// UI textures with English text for which there is a Korean replacement
++const LOCALIZED_TEXTURES: &[&str] = &[
++    "CHAT", "CREATEAVT", "LOGIN", "MSGBOX", "SELECTSVR", "SKILLTREEDLG", "UI03", "UI07",
++    "UI08", "UI09", "UI10", "UI11", "UI12", "UI19", "UI20", "UI21",
++];
++
++pub fn language_hotkey_system(keyboard_input: Res<Input<KeyCode>>) {
++    if keyboard_input.just_pressed(KeyCode::F11) {
++        set_language(current_language().toggled());
++    }
++}
++
++pub fn apply_language_system(
++    state: Option<ResMut<LocalizationState>>,
++    game_data: Option<ResMut<GameData>>,
++    mut query_npc_names: Query<(&Npc, &mut ClientEntityName)>,
++    mut query_item_names: Query<(&ItemDrop, &mut ClientEntityName), Without<Npc>>,
++) {
++    let (Some(mut state), Some(mut game_data)) = (state, game_data) else {
++        return;
++    };
++    let language = current_language();
++    if state.applied == language {
++        return;
++    }
++    state.applied = language;
++
++    let data = &state.data[language as usize];
++    game_data.string_database = data.string_database.clone();
++    game_data.client_strings = data.client_strings.clone();
++    game_data.items = data.items.clone();
++    game_data.npcs = data.npcs.clone();
++    game_data.skills = data.skills.clone();
++    game_data.job_class = data.job_class.clone();
++    game_data.quests = data.quests.clone();
++    game_data.status_effects = data.status_effects.clone();
++    game_data.zone_list = data.zone_list.clone();
++
++    // Names are copied into entities when they spawn, changing them also recreates name tags
++    for (npc, mut name) in query_npc_names.iter_mut() {
++        if let Some(npc_data) = game_data.npcs.get_npc(npc.id) {
++            name.name = npc_data.name.to_string();
++        }
++    }
++    for (item_drop, mut name) in query_item_names.iter_mut() {
++        if let Some(DroppedItem::Item(item)) = item_drop.item.as_ref() {
++            if let Some(item_data) = game_data.items.get_base_item(item.get_item_reference()) {
++                name.name = item_data.name.to_string();
++            }
++        }
++    }
++
++    log::info!("Language changed to {}", language.code());
++
++    if let Some(config_path) = state.config_path.as_ref() {
++        if let Err(error) = save_language(config_path, language) {
++            log::warn!(
++                "Failed to save language to {}: {}",
++                config_path.to_string_lossy(),
++                error
++            );
++        }
++    }
++}
++
++/// Swaps the image contents of ui textures, so every existing sprite follows the language.
++pub fn localize_ui_textures_system(
++    state: Option<ResMut<LocalizationState>>,
++    ui_resources: Option<Res<UiResources>>,
++    asset_server: Res<AssetServer>,
++    mut images: ResMut<Assets<Image>>,
++) {
++    let (Some(mut state), Some(ui_resources)) = (state, ui_resources) else {
++        return;
++    };
++
++    let textures = state.textures.get_or_insert_with(|| {
++        // The same texture can be used by several sprite sheets, only swap it once
++        let mut seen = std::collections::HashSet::new();
++        ui_resources
++            .sprite_sheets
++            .iter()
++            .filter_map(|(_, sheet)| sheet.as_ref())
++            .flat_map(|sheet| sheet.loaded_textures.iter())
++            .filter_map(|texture| {
++                let path = asset_server.get_handle_path(&texture.handle)?;
++                let name = path.path().file_stem()?.to_str()?.to_ascii_uppercase();
++                LOCALIZED_TEXTURES
++                    .contains(&name.as_str())
++                    .then_some(())
++                    .filter(|_| seen.insert(name.clone()))
++                    .map(|_| LocalizedTexture {
++                        target: texture.handle.clone(),
++                        korean_handle: asset_server.load(format!("LANG/KO/{}.DDS", name)),
++                        images: None,
++                        shown: Language::English,
++                    })
++            })
++            .collect()
++    });
++
++    let language = current_language();
++    textures.retain(|texture| {
++        !matches!(
++            asset_server.get_load_state(&texture.korean_handle),
++            LoadState::Failed
++        )
++    });
++
++    for texture in textures.iter_mut() {
++        if texture.images.is_none() {
++            let (Some(english), Some(korean)) = (
++                images.get(&texture.target),
++                images.get(&texture.korean_handle),
++            ) else {
++                continue;
++            };
++            texture.images = Some([english.clone(), korean.clone()]);
++        }
++
++        if texture.shown != language {
++            if let Some(localized) = texture.images.as_ref() {
++                let _ = images.set(&texture.target, localized[language as usize].clone());
++                texture.shown = language;
++            }
++        }
++    }
++}
++
++fn save_language(path: &Path, language: Language) -> Result<(), anyhow::Error> {
++    let source = std::fs::read_to_string(path)?;
++    let updated = update_language_in_toml(&source, language)?;
++    if updated != source {
++        let temporary_path = path.with_extension("toml.tmp");
++        std::fs::write(&temporary_path, updated)?;
++        std::fs::rename(&temporary_path, path)?;
++    }
++    Ok(())
++}
++
++/// Only touches [game] language, everything else including comments is preserved.
++fn update_language_in_toml(source: &str, language: Language) -> Result<String, anyhow::Error> {
++    let mut document = source.parse::<toml_edit::Document>()?;
++    if !document.contains_key("game") {
++        document["game"] = toml_edit::table();
++    }
++    document["game"]["language"] = toml_edit::value(language.code());
++    Ok(document.to_string())
++}
++
++/// Small always visible switch for the screens which have no options menu.
++pub fn ui_language_switch_system(mut egui_context: EguiContexts) {
++    egui::Area::new("language_switch")
++        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
++        .order(egui::Order::Foreground)
++        .show(egui_context.ctx_mut(), |ui| {
++            egui::Frame::window(ui.style()).show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    draw_language_selector(ui);
++                    ui.weak("F11");
++                });
++            });
++        });
++}
++
++pub fn draw_language_selector(ui: &mut egui::Ui) {
++    let mut language = current_language();
++    for option in Language::ALL {
++        if ui
++            .selectable_value(&mut language, option, option.native_name())
++            .clicked()
++        {
++            set_language(option);
++        }
++    }
++}
++
++// The OS overlay supplies font paths only. Never include fonts in source or binaries.
++mod platform_font;
++pub fn korean_font() -> Option<egui::FontData> {
++    for path in platform_font::paths() {
++        let Ok(bytes) = std::fs::read(path) else { continue };
++        let mut best = None;
++        for index in 0..ttf_parser::fonts_in_collection(&bytes).unwrap_or(1) {
++            let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
++            if !"한국어".chars().all(|c| face.glyph_index(c).is_some()) { continue; }
++            let distance = face.weight().to_number().abs_diff(400);
++            best = Some(best.map_or((distance, index), |prev| std::cmp::min(prev, (distance, index))));
++        }
++        if let Some((_, index)) = best {
++            let mut font = egui::FontData::from_owned(bytes);
++            font.index = index;
++            return Some(font);
++        }
++    }
++    None
++}
++
++pub fn add_korean_font(fonts: &mut egui::FontDefinitions) {
++    if let Some(font) = korean_font() {
++        let name = "System Hangul".to_owned();
++        fonts.font_data.insert(name.clone(), font);
++        for family in fonts.families.values_mut() { family.push(name.clone()); }
++    } else {
++        log::warn!("No Hangul font was found. Install the Korean system fonts.");
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn dictionary_translates_exact_and_templates() {
++        let dictionary = Dictionary::parse(include_str!("ko.tsv"));
++        assert_eq!(dictionary.lookup("Settings").unwrap(), "설정");
++        assert_eq!(
++            dictionary.lookup("You have earned 50 Zuly.").unwrap(),
++            "50 줄리를 획득했습니다."
++        );
++        assert_eq!(
++            dictionary
++                .lookup("You have purchased 3x Apple for 10 Zuly.")
++                .unwrap(),
++            "Apple 3개를 10 줄리에 구매했습니다."
++        );
++        assert_eq!(
++            dictionary.lookup("Promote Bob to Master?").unwrap(),
++            "Bob님을 마스터(으)로 승급시킬까요?"
++        );
++        assert!(dictionary.lookup("Some user text").is_none());
++    }
++
++    #[test]
++    fn game_events_are_reversible_and_names_are_not_dictionary_keys() {
++        let dict = Dictionary::parse(include_str!("ko.tsv"));
++        {
++            let mut data = dict.game_text.write().unwrap();
++            data.add("Apple", "사과");
++            data.add("Hello!", "안녕!");
++            data.add("Apple", "");
++            data.add("Apple", "Apple");
++        }
++        let render = |line: &str, lang| dict.localized(line, lang, true).unwrap_or_else(|| line.into());
++        let line = "Master has earned Apple.";
++        assert_eq!(render(line, Language::Korean), "Master님이 사과을(를) 획득했습니다.");
++        assert_eq!(render(line, Language::English), line);
++        assert_eq!(render("Master has earned 사과.", Language::English), line);
++        assert_eq!(render("Started quest \"Apple\".", Language::Korean), "퀘스트 시작: 사과");
++        assert_eq!(render("Completed quest \"사과\".", Language::English), "Completed quest \"Apple\".");
++        assert_eq!(render("Hello!", Language::Korean), "안녕!");
++        assert_eq!(render("안녕!", Language::English), "Hello!");
++        assert_eq!(render("Master has joined the party.", Language::Korean), "Master님이 파티에 참가했습니다.");
++        assert!(dict.lookup("Apple").is_none());
++        for cmd in ["/pshop", "  @Master hello", "! /item 1 2", "  /help", ""] {
++            assert_eq!(player_text(cmd), cmd);
++        }
++    }
++
++    #[test]
++    fn every_template_has_matching_placeholders() {
++        for line in include_str!("ko.tsv").lines() {
++            let Some((english, korean)) = line.split_once('\t') else {
++                continue;
++            };
++            assert_eq!(
++                english.matches("{}").count(),
++                korean.matches('{').count(),
++                "{}",
++                line
++            );
++        }
++    }
++
++    #[test]
++    fn saving_language_preserves_other_settings() {
++        let source = "# comment\r\n[server]\r\nip = \"127.0.0.1\" # host\r\n\r\n[sound]\r\nenabled = true\r\n";
++        let updated = update_language_in_toml(source, Language::Korean).unwrap();
++        assert!(updated.contains("ip = \"127.0.0.1\" # host"));
++        assert!(updated.contains("[game]\nlanguage = \"ko\""));
++        let updated = update_language_in_toml(&updated, Language::English).unwrap();
++        assert_eq!(updated.matches("language").count(), 1);
++        assert!(updated.contains("language = \"en\""));
++        assert!(updated.contains("# comment"));
++    }
++}
+diff --git a/src/protocol/irose/game_client.rs b/src/protocol/irose/game_client.rs
+index 8fa9ce7..e492c0c 100644
+--- a/src/protocol/irose/game_client.rs
++++ b/src/protocol/irose/game_client.rs
+@@ -1,6 +1,5 @@
+ use async_trait::async_trait;
+ use num_traits::FromPrimitive;
+-use std::net::SocketAddr;
+ use tokio::net::TcpStream;
+ 
+ use rose_data::{QuestTriggerHash, SkillId};
+@@ -14,7 +13,7 @@ use rose_game_common::{
+         },
+     },
+ };
+-use rose_network_common::{Connection, Packet, PacketCodec};
++use rose_network_common::{truncate_utf8, Connection, Packet, PacketCodec};
+ use rose_network_irose::{
+     game_client_packets::{
+         PacketClientAttack, PacketClientBankMoveItem, PacketClientBankOpen,
+@@ -69,8 +68,13 @@ use rose_network_irose::{
+ 
+ use crate::protocol::{ProtocolClient, ProtocolClientError};
+ 
++/// The server ignores longer chat messages.
++const MAX_CHAT_TEXT_BYTES: usize = 768;
++/// Packets are limited to 2047 bytes and the server adds the sender name when it relays chat.
++const MAX_FRIEND_CHAT_TEXT_BYTES: usize = 1900;
++
+ pub struct GameClient {
+-    server_address: SocketAddr,
++    server_address: String,
+     client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+     server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+     packet_codec: Box<dyn PacketCodec + Send + Sync>,
+@@ -78,7 +82,7 @@ pub struct GameClient {
+ 
+ impl GameClient {
+     pub fn new(
+-        server_address: SocketAddr,
++        server_address: String,
+         packet_codec_seed: u32,
+         client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+         server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+@@ -1349,7 +1353,9 @@ impl GameClient {
+             }
+             ClientMessage::Chat { ref text } => {
+                 connection
+-                    .write_packet(Packet::from(&PacketClientChat { text }))
++                    .write_packet(Packet::from(&PacketClientChat {
++                        text: truncate_utf8(text, MAX_CHAT_TEXT_BYTES),
++                    }))
+                     .await?
+             }
+             ClientMessage::FriendListRequest => {
+@@ -1385,7 +1391,10 @@ impl GameClient {
+                 ref text,
+             } => {
+                 connection
+-                    .write_packet(Packet::from(&PacketClientMessengerChat { friend_id, text }))
++                    .write_packet(Packet::from(&PacketClientMessengerChat {
++                        friend_id,
++                        text: truncate_utf8(text, MAX_FRIEND_CHAT_TEXT_BYTES),
++                    }))
+                     .await?
+             }
+             ClientMessage::ChangeAmmo {
+diff --git a/src/protocol/irose/login_client.rs b/src/protocol/irose/login_client.rs
+index a61be3d..9604191 100644
+--- a/src/protocol/irose/login_client.rs
++++ b/src/protocol/irose/login_client.rs
+@@ -1,6 +1,5 @@
+ use async_trait::async_trait;
+ use num_traits::FromPrimitive;
+-use std::net::SocketAddr;
+ use tokio::net::TcpStream;
+ 
+ use rose_game_common::messages::{
+@@ -25,7 +24,7 @@ use rose_network_irose::{
+ use crate::protocol::{ProtocolClient, ProtocolClientError};
+ 
+ pub struct LoginClient {
+-    server_address: SocketAddr,
++    server_address: String,
+     client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+     server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+     packet_codec: Box<dyn PacketCodec + Send + Sync>,
+@@ -33,7 +32,7 @@ pub struct LoginClient {
+ 
+ impl LoginClient {
+     pub fn new(
+-        server_address: SocketAddr,
++        server_address: String,
+         client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+         server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+     ) -> Self {
+diff --git a/src/protocol/irose/world_client.rs b/src/protocol/irose/world_client.rs
+index fa883ab..39a7f0b 100644
+--- a/src/protocol/irose/world_client.rs
++++ b/src/protocol/irose/world_client.rs
+@@ -1,6 +1,5 @@
+ use async_trait::async_trait;
+ use num_traits::FromPrimitive;
+-use std::net::SocketAddr;
+ use tokio::net::TcpStream;
+ 
+ use rose_game_common::{
+@@ -27,7 +26,7 @@ use rose_network_irose::{
+ use crate::protocol::{ProtocolClient, ProtocolClientError};
+ 
+ pub struct WorldClient {
+-    server_address: SocketAddr,
++    server_address: String,
+     client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+     server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+     packet_codec: Box<dyn PacketCodec + Send + Sync>,
+@@ -35,7 +34,7 @@ pub struct WorldClient {
+ 
+ impl WorldClient {
+     pub fn new(
+-        server_address: SocketAddr,
++        server_address: String,
+         packet_codec_seed: u32,
+         client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
+         server_message_tx: crossbeam_channel::Sender<ServerMessage>,
+diff --git a/src/protocol/mod.rs b/src/protocol/mod.rs
+index 4646deb..0f9e60f 100644
+--- a/src/protocol/mod.rs
++++ b/src/protocol/mod.rs
+@@ -1,10 +1,23 @@
++use std::time::Duration;
++
+ use async_trait::async_trait;
+ use thiserror::Error;
+ 
++/// The operating system can take over 20 seconds to give up on an unreachable server.
++pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
++/// Sending only blocks when the server stopped reading from the connection.
++pub const SEND_TIMEOUT: Duration = Duration::from_secs(15);
++
+ #[derive(Debug, Error)]
+ pub enum ProtocolClientError {
+     #[error("client initiated disconnect")]
+     ClientInitiatedDisconnect,
++
++    #[error("timed out connecting to server")]
++    ConnectTimeout,
++
++    #[error("timed out sending to server")]
++    SendTimeout,
+ }
+ 
+ #[async_trait]
+@@ -18,7 +31,12 @@ macro_rules! implement_protocol_client {
+         #[async_trait]
+         impl ProtocolClient for $x {
+             async fn run_connection(&mut self) -> Result<(), anyhow::Error> {
+-                let socket = TcpStream::connect(&self.server_address).await?;
++                let socket = tokio::time::timeout(
++                    $crate::protocol::CONNECT_TIMEOUT,
++                    TcpStream::connect(&self.server_address),
++                )
++                .await
++                .map_err(|_| ProtocolClientError::ConnectTimeout)??;
+                 let mut connection = Connection::new(socket, self.packet_codec.as_ref());
+ 
+                 loop {
+@@ -41,7 +59,12 @@ macro_rules! implement_protocol_client {
+                         },
+                         server_message = self.client_message_rx.recv() => {
+                             if let Some(message) = server_message {
+-                                self.handle_client_message(&mut connection, message).await?;
++                                tokio::time::timeout(
++                                    $crate::protocol::SEND_TIMEOUT,
++                                    self.handle_client_message(&mut connection, message),
++                                )
++                                .await
++                                .map_err(|_| ProtocolClientError::SendTimeout)??;
+                             } else {
+                                 return Err(ProtocolClientError::ClientInitiatedDisconnect.into());
+                             }
+diff --git a/src/resources/network_thread.rs b/src/resources/network_thread.rs
+index 03e7b7c..c1385df 100644
+--- a/src/resources/network_thread.rs
++++ b/src/resources/network_thread.rs
+@@ -1,6 +1,6 @@
+ use bevy::prelude::Resource;
+ 
+-use crate::protocol::ProtocolClient;
++use crate::protocol::{ProtocolClient, ProtocolClientError};
+ 
+ pub enum NetworkThreadMessage {
+     RunProtocolClient(Box<dyn ProtocolClient + Send + Sync>),
+@@ -21,23 +21,27 @@ impl NetworkThread {
+ pub fn run_network_thread(
+     mut control_rx: tokio::sync::mpsc::UnboundedReceiver<NetworkThreadMessage>,
+ ) {
+-    loop {
+-        tokio::runtime::Builder::new_current_thread()
+-            .enable_all()
+-            .build()
+-            .unwrap()
+-            .block_on(async {
+-                loop {
+-                    match control_rx.recv().await {
+-                        Some(NetworkThreadMessage::RunProtocolClient(mut client)) => {
+-                            tokio::spawn(async move {
+-                                client.run_connection().await.ok();
+-                            });
+-                        }
+-                        Some(NetworkThreadMessage::Exit) => return,
+-                        None => return,
++    tokio::runtime::Builder::new_current_thread()
++        .enable_all()
++        .build()
++        .unwrap()
++        .block_on(async {
++            loop {
++                match control_rx.recv().await {
++                    Some(NetworkThreadMessage::RunProtocolClient(mut client)) => {
++                        tokio::spawn(async move {
++                            if let Err(error) = client.run_connection().await {
++                                if !matches!(
++                                    error.downcast_ref(),
++                                    Some(ProtocolClientError::ClientInitiatedDisconnect)
++                                ) {
++                                    log::warn!("Server connection closed: {}", error);
++                                }
++                            }
++                        });
+                     }
++                    Some(NetworkThreadMessage::Exit) | None => return,
+                 }
+-            })
+-    }
++            }
++        })
+ }
+diff --git a/src/systems/background_music_system.rs b/src/systems/background_music_system.rs
+index 40d9c84..40fe2ca 100644
+--- a/src/systems/background_music_system.rs
++++ b/src/systems/background_music_system.rs
+@@ -66,7 +66,7 @@ pub fn background_music_system(
+                             commands.entity(entity).despawn();
+                         }
+ 
+-                        if let Some(audio_source) = background_music.night_audio_source.as_ref() {
++                        if let Some(audio_source) = background_music.day_audio_source.as_ref() {
+                             background_music.entity = Some(
+                                 commands
+                                     .spawn((
+diff --git a/src/systems/chat_bubble_system.rs b/src/systems/chat_bubble_system.rs
+index 6f18c17..fb1a84e 100644
+--- a/src/systems/chat_bubble_system.rs
++++ b/src/systems/chat_bubble_system.rs
+@@ -59,6 +59,14 @@ pub struct ChatBubbleLifetime {
+     pub remaining: f32,
+ }
+ 
++#[derive(Clone, bevy::prelude::Component)]
++pub struct BubbleSource {
++    original: String,
++    displayed: String,
++    revision: (crate::localization::Language, u64),
++    remaining: Option<f32>,
++}
++
+ #[derive(Clone)]
+ pub struct ChatBubbleAssets {
+     pub single_line: Handle<Image>,
+@@ -88,6 +96,7 @@ struct ChatBubbleCacheKey {
+ #[cfg(not(windows))]
+ #[derive(Clone)]
+ struct ChatBubblePendingData {
++    source: BubbleSource,
+     cache_key: ChatBubbleCacheKey,
+     galley: Arc<egui::Galley>,
+ }
+@@ -175,13 +184,14 @@ fn split_classic_chat_bubble_text(text: &str) -> Vec<String> {
+         let mut chunks = Vec::new();
+         let mut start = 0usize;
+         let mut len = 0usize;
+-        for (index, _) in source.char_indices() {
+-            if len == CHAT_BUBBLE_TEXT_SPLIT_LENGTH {
++        for (index, c) in source.char_indices() {
++            let width = if c >= '\u{1100}' { 2 } else { 1 };
++            if len + width > CHAT_BUBBLE_TEXT_SPLIT_LENGTH {
+                 chunks.push(source[start..index].to_string());
+                 start = index;
+                 len = 0;
+             }
+-            len += 1;
++            len += width;
+         }
+         chunks.push(source[start..].to_string());
+         chunks
+@@ -489,7 +499,7 @@ pub fn chat_bubble_system(
+     #[cfg_attr(windows, allow(unused_variables))] query_window: Query<Entity, With<PrimaryWindow>>,
+     query_bubbles: Query<(Entity, &ChatBubbleOwner)>,
+     mut query_lifetimes: Query<
+-        (Entity, &ChatBubbleOwner, &mut ChatBubbleLifetime),
++        (Entity, &ChatBubbleOwner, &mut ChatBubbleLifetime, &mut BubbleSource),
+         With<ChatBubble>,
+     >,
+     query_bubble_entity: Query<&ChatBubbleEntity>,
+@@ -533,23 +543,24 @@ pub fn chat_bubble_system(
+     }
+ 
+     let bubble_assets = ensure_chat_bubble_assets(&asset_server, &mut chat_bubble_cache.assets);
+-    let expired_bubbles: Vec<_> = query_lifetimes
+-        .iter_mut()
+-        .filter_map(|(bubble_entity, bubble_owner, mut lifetime)| {
+-            if advance_chat_bubble_lifetime(&mut lifetime, time.delta_seconds()) {
+-                Some((bubble_entity, bubble_owner.0))
+-            } else {
+-                None
+-            }
+-        })
+-        .collect();
+-    for (bubble_entity, bubble_owner) in expired_bubbles {
+-        despawn_chat_bubble(
+-            &mut commands,
+-            bubble_owner,
+-            bubble_entity,
+-            &query_bubble_entity,
+-        );
++    let revision = crate::localization::chat_revision();
++    let mut updates = HashMap::<Entity, (String, Option<f32>)>::default();
++    let mut expired = Vec::new();
++    for (entity, owner, mut lifetime, source) in query_lifetimes.iter_mut() {
++        if advance_chat_bubble_lifetime(&mut lifetime, time.delta_seconds()) {
++            expired.push((entity, owner.0));
++        } else if source.revision != revision {
++            updates.insert(owner.0, (source.original.clone(), Some(lifetime.remaining)));
++        }
++    }
++    // Same-frame messages replace a refresh for the same speaker, never the reverse.
++    for event in world_chat_bubble_events.iter() {
++        if !event.text.trim().is_empty() {
++            updates.insert(event.entity, (event.text.clone(), None));
++        }
++    }
++    for (entity, owner) in expired {
++        despawn_chat_bubble(&mut commands, owner, entity, &query_bubble_entity);
+     }
+ 
+     #[cfg(not(windows))]
+@@ -559,6 +570,14 @@ pub fn chat_bubble_system(
+             let Some(pending_data) = chat_bubble_cache.pending.remove(&owner_entity) else {
+                 continue;
+             };
++            if matches!(updates.get(&owner_entity), Some((_, None))) {
++                continue;
++            }
++            if pending_data.source.revision != revision {
++                updates.entry(owner_entity).or_insert((pending_data.source.original, pending_data.source.remaining));
++                continue;
++            }
++            updates.remove(&owner_entity);
+             let cache_key = pending_data.cache_key.clone();
+             let pending_data_clone = pending_data.clone();
+ 
+@@ -588,6 +607,7 @@ pub fn chat_bubble_system(
+             spawn_chat_bubble(
+                 &mut commands,
+                 owner_entity,
++                pending_data_clone.source,
+                 existing_bubble.map(|entity| entity.0),
+                 &query_bubble_entity,
+                 &bubble_assets,
+@@ -597,18 +617,36 @@ pub fn chat_bubble_system(
+         }
+     }
+ 
+-    for event in world_chat_bubble_events.iter() {
+-        let text = event.text.trim();
+-        if text.is_empty() {
+-            continue;
+-        }
+-
++    for (owner, (original, remaining)) in updates {
+         let Ok((existing_bubble, model_height, equipment, vehicle, client_entity)) =
+-            query_owner.get(event.entity)
++            query_owner.get(owner)
+         else {
+             continue;
+         };
+-
++        let is_npc = client_entity.is_some_and(|e| matches!(e.entity_type,
++            ClientEntityType::Monster | ClientEntityType::Npc));
++        let translated = if is_npc {
++            crate::localization::npc_text(&original)
++        } else {
++            crate::localization::player_text(&original)
++        };
++        let text = translated.trim();
++        if remaining.is_some() {
++            if let Some(existing) = existing_bubble {
++                if let Ok((_, _, _, mut source)) = query_lifetimes.get_mut(existing.0) {
++                    if source.displayed == text {
++                        source.revision = revision;
++                        continue;
++                    }
++                }
++            }
++        }
++        let source = BubbleSource {
++            original: original.clone(),
++            displayed: text.to_owned(),
++            revision,
++            remaining,
++        };
+         let style = chat_bubble_style(client_entity);
+         let lines = split_classic_chat_bubble_text(text);
+         let row_count = lines.len();
+@@ -628,7 +666,8 @@ pub fn chat_bubble_system(
+         if let Some(chat_bubble_data) = chat_bubble_cache.cache.get(&cache_key).cloned() {
+             spawn_chat_bubble(
+                 &mut commands,
+-                event.entity,
++                owner,
++                source,
+                 existing_bubble.map(|entity| entity.0),
+                 &query_bubble_entity,
+                 &bubble_assets,
+@@ -652,7 +691,8 @@ pub fn chat_bubble_system(
+ 
+             spawn_chat_bubble(
+                 &mut commands,
+-                event.entity,
++                owner,
++                source,
+                 existing_bubble.map(|entity| entity.0),
+                 &query_bubble_entity,
+                 &bubble_assets,
+@@ -668,7 +708,7 @@ pub fn chat_bubble_system(
+                 create_chat_bubble_galley(egui_context.ctx_mut(), &rendered_text, scale_value);
+             chat_bubble_cache
+                 .pending
+-                .insert(event.entity, ChatBubblePendingData { cache_key, galley });
++                .insert(owner, ChatBubblePendingData { source, cache_key, galley });
+         }
+     }
+ }
+@@ -676,6 +716,7 @@ pub fn chat_bubble_system(
+ fn spawn_chat_bubble(
+     commands: &mut Commands,
+     owner_entity: Entity,
++    source: BubbleSource,
+     existing_bubble: Option<Entity>,
+     query_bubble_entity: &Query<&ChatBubbleEntity>,
+     bubble_assets: &ChatBubbleAssets,
+@@ -688,11 +729,15 @@ fn spawn_chat_bubble(
+ 
+     let mut lifetime = ChatBubbleLifetime { remaining: 0.0 };
+     reset_chat_bubble_lifetime(&mut lifetime);
++    if let Some(remaining) = source.remaining {
++        lifetime.remaining = remaining;
++    }
+ 
+     let bubble_entity = commands
+         .spawn((
+             ChatBubble,
+             ChatBubbleOwner(owner_entity),
++            source,
+             lifetime,
+             Visibility::Inherited,
+             ComputedVisibility::default(),
+diff --git a/src/systems/collision_system.rs b/src/systems/collision_system.rs
+index ae680e4..660656f 100644
+--- a/src/systems/collision_system.rs
++++ b/src/systems/collision_system.rs
+@@ -283,6 +283,7 @@ mod tests {
+             skybox_id: None,
+             party_xp_a: 0,
+             party_xp_b: 0,
++            source_zone_path: Default::default(),
+         }
+     }
+ 
+diff --git a/src/systems/connection_recovery_system.rs b/src/systems/connection_recovery_system.rs
+new file mode 100644
+index 0000000..bf558e4
+--- /dev/null
++++ b/src/systems/connection_recovery_system.rs
+@@ -0,0 +1,368 @@
++use std::time::Duration;
++
++use bevy::prelude::{
++    Commands, DespawnRecursiveExt, Entity, EventReader, EventWriter, Local, NextState, Or, Res, ResMut,
++    State, Time, With, World,
++};
++
++use rose_game_common::messages::server::CreateCharacterError;
++
++use crate::{
++    components::{ClientEntity, PlayerCharacter},
++    events::{MessageBoxEvent, WorldConnectionEvent},
++    resources::{
++        AppState, CharacterSelectState, ClientEntityList, GameConnection, LoginConnection,
++        LoginState, ServerList, WorldConnection,
++    },
++};
++
++/// A step of entering the game during which the player can only wait for the server.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum EntryStage {
++    Login,
++    JoinServer,
++    CreateCharacter,
++    ConnectGame,
++    EnterZone,
++}
++
++impl EntryStage {
++    fn current(
++        app_state: &AppState,
++        login_state: Option<&LoginState>,
++        character_select_state: Option<&CharacterSelectState>,
++    ) -> Option<Self> {
++        match app_state {
++            AppState::GameLogin => match login_state? {
++                LoginState::WaitServerList => Some(Self::Login),
++                LoginState::JoiningServer => Some(Self::JoinServer),
++                LoginState::Input | LoginState::ServerSelect => None,
++            },
++            AppState::GameCharacterSelect => match character_select_state? {
++                CharacterSelectState::CharacterCreating => Some(Self::CreateCharacter),
++                CharacterSelectState::ConnectingGameServer => Some(Self::ConnectGame),
++                CharacterSelectState::Leaving | CharacterSelectState::Loading => {
++                    Some(Self::EnterZone)
++                }
++                CharacterSelectState::Entering
++                | CharacterSelectState::CharacterSelect(_)
++                | CharacterSelectState::CharacterCreate => None,
++            },
++            _ => None,
++        }
++    }
++
++    fn timeout(self) -> Duration {
++        match self {
++            // Includes loading the zone from disk
++            Self::EnterZone => Duration::from_secs(180),
++            // Longer than protocol::CONNECT_TIMEOUT, so an unreachable server is reported as such
++            _ => Duration::from_secs(20),
++        }
++    }
++
++    fn timeout_message(self) -> &'static str {
++        match self {
++            Self::Login => "The login server is not responding. Please try again.",
++            Self::JoinServer => "The world server is not responding. Please try again.",
++            Self::CreateCharacter => {
++                "The server did not respond to creating the character. Please try again."
++            }
++            Self::ConnectGame => "The game server is not responding. Please log in again.",
++            Self::EnterZone => "Could not finish entering the game. Please log in again.",
++        }
++    }
++}
++
++#[derive(Default)]
++pub struct EntryTimer {
++    stage: Option<EntryStage>,
++    elapsed: Duration,
++}
++
++impl EntryTimer {
++    /// Returns the stage once it has been waiting for longer than its timeout.
++    fn tick(&mut self, stage: Option<EntryStage>, delta: Duration) -> Option<EntryStage> {
++        if self.stage != stage {
++            *self = Self {
++                stage,
++                elapsed: Duration::ZERO,
++            };
++            return None;
++        }
++
++        // A reply may already be queued after a long frame, such as when loading a zone, so one
++        // slow frame must not use up the whole timeout.
++        self.elapsed += delta.min(Duration::from_secs(1));
++        let stage = stage.filter(|stage| self.elapsed >= stage.timeout())?;
++        *self = Self::default();
++        Some(stage)
++    }
++}
++
++fn create_character_error_message(error: &CreateCharacterError) -> &'static str {
++    match error {
++        CreateCharacterError::Failed => "Could not create the character. Please try again.",
++        CreateCharacterError::AlreadyExists => "This character name is already in use.",
++        CreateCharacterError::InvalidValue => "This character name or appearance is not allowed.",
++        CreateCharacterError::NoMoreSlots => "You cannot create any more characters.",
++    }
++}
++
++/// Removes everything which was received from the game server, otherwise the next login would
++/// have two player characters.
++fn remove_game_session(world: &mut World) {
++    world.remove_resource::<GameConnection>();
++
++    let entities: Vec<Entity> = world
++        .query_filtered::<Entity, Or<(With<ClientEntity>, With<PlayerCharacter>)>>()
++        .iter(world)
++        .collect();
++    for entity in entities {
++        if let Some(entity) = world.get_entity_mut(entity) {
++            entity.despawn_recursive();
++        }
++    }
++
++    if let Some(mut client_entity_list) = world.get_resource_mut::<ClientEntityList>() {
++        client_entity_list.clear();
++        client_entity_list.player_entity = None;
++        client_entity_list.player_entity_id = None;
++        client_entity_list.zone_id = None;
++    }
++}
++
++/// Ends waiting for a server which failed or stopped responding, tells the player why, and goes
++/// back to a screen from which they can try again. Must run in PreUpdate after the connection
++/// systems, before any other system uses the entities which are removed here.
++#[allow(clippy::too_many_arguments)]
++pub fn connection_recovery_system(
++    mut commands: Commands,
++    time: Res<Time>,
++    mut timer: Local<EntryTimer>,
++    mut had_game_connection: Local<bool>,
++    app_state: Res<State<AppState>>,
++    mut app_state_next: ResMut<NextState<AppState>>,
++    mut login_state: Option<ResMut<LoginState>>,
++    mut character_select_state: Option<ResMut<CharacterSelectState>>,
++    world_connection: Option<Res<WorldConnection>>,
++    game_connection: Option<Res<GameConnection>>,
++    mut world_connection_events: EventReader<WorldConnectionEvent>,
++    mut message_box_events: EventWriter<MessageBoxEvent>,
++) {
++    let mut show_message = |message: &str| {
++        message_box_events.send(MessageBoxEvent::Show {
++            message: message.to_string(),
++            modal: true,
++            ok: None,
++            cancel: None,
++        });
++    };
++
++    for event in world_connection_events.iter() {
++        match event {
++            WorldConnectionEvent::CreateCharacterError { error } => {
++                show_message(create_character_error_message(error));
++            }
++            WorldConnectionEvent::DeleteCharacterError { .. } => {
++                show_message("Could not delete the character. Please try again.");
++            }
++            _ => {}
++        }
++    }
++
++    let lost_game_connection = *had_game_connection && game_connection.is_none();
++    *had_game_connection = game_connection.is_some();
++
++    if matches!(app_state.get(), AppState::GameLogin) {
++        // Replies which arrive after giving up must not continue a login in the background
++        if game_connection.is_some() || lost_game_connection {
++            *had_game_connection = false;
++            commands.add(remove_game_session);
++        }
++        if world_connection.is_some() && matches!(login_state.as_deref(), Some(LoginState::Input)) {
++            commands.remove_resource::<WorldConnection>();
++        }
++    } else if lost_game_connection
++        && matches!(
++            app_state.get(),
++            AppState::GameCharacterSelect | AppState::Game
++        )
++    {
++        *timer = EntryTimer::default();
++        show_message("Lost connection to the game server. Please log in again.");
++        commands.remove_resource::<WorldConnection>();
++        commands.add(remove_game_session);
++        app_state_next.set(AppState::GameLogin);
++        return;
++    }
++
++    let stage = EntryStage::current(
++        app_state.get(),
++        login_state.as_deref(),
++        character_select_state.as_deref(),
++    );
++    let Some(stage) = timer.tick(stage, time.raw_delta()) else {
++        return;
++    };
++
++    log::warn!("Timed out waiting for server during {:?}", stage);
++    show_message(stage.timeout_message());
++
++    match stage {
++        EntryStage::Login | EntryStage::JoinServer => {
++            commands.remove_resource::<LoginConnection>();
++            commands.remove_resource::<WorldConnection>();
++            commands.remove_resource::<ServerList>();
++            if let Some(login_state) = login_state.as_mut() {
++                **login_state = LoginState::Input;
++            }
++        }
++        EntryStage::CreateCharacter => {
++            if let Some(character_select_state) = character_select_state.as_mut() {
++                **character_select_state = CharacterSelectState::CharacterCreate;
++            }
++        }
++        EntryStage::ConnectGame | EntryStage::EnterZone => {
++            *had_game_connection = false;
++            commands.remove_resource::<WorldConnection>();
++            commands.add(remove_game_session);
++            app_state_next.set(AppState::GameLogin);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use bevy::prelude::{App, Events, Update};
++    use rose_game_common::data::Password;
++
++    const FRAME: Duration = Duration::from_millis(500);
++
++    fn test_app(state: AppState) -> App {
++        let mut app = App::new();
++        app.insert_resource(State::new(state))
++            .init_resource::<NextState<AppState>>()
++            .init_resource::<Time>()
++            .init_resource::<ClientEntityList>()
++            .add_event::<MessageBoxEvent>()
++            .add_event::<WorldConnectionEvent>()
++            .add_systems(Update, connection_recovery_system);
++        app
++    }
++
++    fn game_connection() -> GameConnection {
++        let (client_message_tx, _) = tokio::sync::mpsc::unbounded_channel();
++        let (_, server_message_rx) = crossbeam_channel::unbounded();
++        GameConnection::new(
++            client_message_tx,
++            server_message_rx,
++            0,
++            Password::Plaintext(String::new()),
++        )
++    }
++
++    fn messages(app: &mut App) -> Vec<String> {
++        app.world
++            .resource_mut::<Events<MessageBoxEvent>>()
++            .drain()
++            .map(|MessageBoxEvent::Show { message, .. }| message)
++            .collect()
++    }
++
++    #[test]
++    fn timer_expires_once_and_restarts_for_the_next_attempt() {
++        let mut timer = EntryTimer::default();
++        for _ in 0..2 {
++            assert_eq!(timer.tick(Some(EntryStage::Login), FRAME), None);
++            for _ in 0..39 {
++                assert_eq!(timer.tick(Some(EntryStage::Login), FRAME), None);
++            }
++            assert_eq!(
++                timer.tick(Some(EntryStage::Login), FRAME),
++                Some(EntryStage::Login)
++            );
++        }
++    }
++
++    #[test]
++    fn timer_restarts_when_progress_is_made_and_ignores_long_frames() {
++        let mut timer = EntryTimer::default();
++        timer.tick(Some(EntryStage::Login), FRAME);
++        for _ in 0..19 {
++            assert_eq!(
++                timer.tick(Some(EntryStage::Login), Duration::from_secs(60)),
++                None
++            );
++        }
++        assert_eq!(timer.tick(Some(EntryStage::JoinServer), FRAME), None);
++        assert_eq!(timer.elapsed, Duration::ZERO);
++        assert_eq!(timer.tick(None, FRAME), None);
++    }
++
++    #[test]
++    fn only_screens_without_input_have_a_timeout() {
++        let login = |state| EntryStage::current(&AppState::GameLogin, Some(&state), None);
++        assert_eq!(login(LoginState::Input), None);
++        assert_eq!(login(LoginState::ServerSelect), None);
++        assert_eq!(login(LoginState::WaitServerList), Some(EntryStage::Login));
++        assert_eq!(
++            login(LoginState::JoiningServer),
++            Some(EntryStage::JoinServer)
++        );
++
++        let select =
++            |state| EntryStage::current(&AppState::GameCharacterSelect, None, Some(&state));
++        assert_eq!(select(CharacterSelectState::CharacterSelect(Some(0))), None);
++        assert_eq!(
++            select(CharacterSelectState::ConnectingGameServer),
++            Some(EntryStage::ConnectGame)
++        );
++        assert_eq!(
++            select(CharacterSelectState::Loading),
++            Some(EntryStage::EnterZone)
++        );
++        assert_eq!(EntryStage::current(&AppState::Game, None, None), None);
++    }
++
++    #[test]
++    fn losing_the_game_server_returns_to_login_without_the_old_player() {
++        let mut app = test_app(AppState::Game);
++        app.insert_resource(game_connection());
++        let player = app.world.spawn(PlayerCharacter {}).id();
++        app.world
++            .resource_mut::<ClientEntityList>()
++            .player_entity = Some(player);
++        app.update();
++        assert!(messages(&mut app).is_empty());
++
++        app.world.remove_resource::<GameConnection>();
++        app.update();
++
++        assert_eq!(messages(&mut app).len(), 1);
++        assert_eq!(
++            app.world.resource::<NextState<AppState>>().0,
++            Some(AppState::GameLogin)
++        );
++        assert!(app.world.get_entity(player).is_none());
++        assert!(app
++            .world
++            .resource::<ClientEntityList>()
++            .player_entity
++            .is_none());
++
++        app.update();
++        assert!(messages(&mut app).is_empty());
++    }
++
++    #[test]
++    fn late_game_connection_is_dropped_on_the_login_screen() {
++        let mut app = test_app(AppState::GameLogin);
++        app.insert_resource(LoginState::Input);
++        app.insert_resource(game_connection());
++        app.update();
++        assert!(!app.world.contains_resource::<GameConnection>());
++        assert!(messages(&mut app).is_empty());
++    }
++}
+diff --git a/src/systems/conversation_dialog_system.rs b/src/systems/conversation_dialog_system.rs
+index ddacdee..16b7e5b 100644
+--- a/src/systems/conversation_dialog_system.rs
++++ b/src/systems/conversation_dialog_system.rs
+@@ -9,6 +9,7 @@ use rose_file_readers::{ConFile, ConMessageType};
+ 
+ use crate::{
+     components::{ClientEntityName, PlayerCharacter, Position},
++    localization::get_ltb_string,
+     events::ConversationDialogEvent,
+     resources::{
+         ConversationDialogState as ConversationDialogResource, GameData, UiResources, UiSprite,
+@@ -23,6 +24,7 @@ use crate::{
+ };
+ 
+ pub struct GeneratedDialogResponse {
++    string_id: usize,
+     pub text: egui::text::LayoutJob,
+     pub galley: Option<Arc<egui::text::Galley>>,
+     pub action_function: String,
+@@ -31,6 +33,8 @@ pub struct GeneratedDialogResponse {
+ 
+ #[derive(Default)]
+ pub struct GeneratedDialog {
++    message_id: Option<usize>,
++    language: crate::localization::Language,
+     pub message: egui::text::LayoutJob,
+     pub responses: Vec<GeneratedDialogResponse>,
+ }
+@@ -235,6 +239,26 @@ fn message_layout_job(response_number: Option<usize>, message: &str) -> egui::te
+ }
+ 
+ impl GeneratedDialog {
++    // Never replay Lua conditions, actions or quest rewards just to change a label.
++    fn relocalize(&mut self, game_data: &GameData, context: &LuaVMContext) {
++        let language = crate::localization::current_language();
++        if self.language == language {
++            return;
++        }
++        self.language = language;
++        let line = |row| get_ltb_string(&game_data.ltb_event, row)
++            .map(|text| parse_message(&text, context));
++        if let Some(message) = self.message_id.and_then(line) {
++            self.message = message_layout_job(None, &message);
++        }
++        for (index, response) in self.responses.iter_mut().enumerate() {
++            if let Some(message) = line(response.string_id) {
++                response.text = message_layout_job(Some(index), &message);
++                response.galley = None;
++            }
++        }
++    }
++
+     fn run_menu(
+         &mut self,
+         lua_vm: &mut Lua4VM,
+@@ -293,12 +317,14 @@ impl GeneratedDialog {
+                 ConMessageType::Close
+                 | ConMessageType::PlayerSelect
+                 | ConMessageType::JumpSelect => {
+-                    if let Some(response_text) = game_data
+-                        .ltb_event
+-                        .get_string(message.string_id as usize, 2)
++                    if let Some(response_text) = get_ltb_string(
++                        &game_data.ltb_event,
++                        message.string_id as usize,
++                    )
+                         .map(|message| parse_message(&message, user_context))
+                     {
+                         self.responses.push(GeneratedDialogResponse {
++                            string_id: message.string_id as usize,
+                             text: message_layout_job(
+                                 Some(self.responses.len()),
+                                 response_text.as_str(),
+@@ -312,11 +338,14 @@ impl GeneratedDialog {
+                     }
+                 }
+                 ConMessageType::NextMessage | ConMessageType::ShowMessage => {
+-                    if let Some(message_text) = game_data
+-                        .ltb_event
+-                        .get_string(message.string_id as usize, 2)
++                    if let Some(message_text) = get_ltb_string(
++                        &game_data.ltb_event,
++                        message.string_id as usize,
++                    )
+                         .map(|message| parse_message(&message, user_context))
+                     {
++                        self.message_id = Some(message.string_id as usize);
++                        self.language = crate::localization::current_language();
+                         self.message = message_layout_job(None, message_text.as_str());
+                         self.responses.clear();
+ 
+@@ -493,6 +522,7 @@ pub fn conversation_dialog_system(
+     }
+ 
+     if let Some(dialog_state) = current_dialog_state.as_mut() {
++        dialog_state.generated_dialog.relocalize(&game_data, &user_context);
+         conversation_dialog_state.is_open = true;
+         let mut selected_response = None;
+         let mut open = true;
+diff --git a/src/systems/game_connection_system.rs b/src/systems/game_connection_system.rs
+index 849c362..f3f7daa 100644
+--- a/src/systems/game_connection_system.rs
++++ b/src/systems/game_connection_system.rs
+@@ -1016,10 +1016,13 @@ pub fn game_connection_system(
+                     commands.add(move |world: &mut World| {
+                         if let Some(name) = world.entity(chat_entity).get::<ClientEntityName>() {
+                             let name = name.to_string();
+-                            world.resource_mut::<Events<ChatboxEvent>>().send(ChatboxEvent::Say(
+-                                name,
+-                                text.clone(),
+-                            ));
++                            // Keep both displays on the original line; localize at render time.
++                            let event = if let Some(npc) = world.get::<Npc>(chat_entity) {
++                                ChatboxEvent::Npc(npc.id, name, text.clone())
++                            } else {
++                                ChatboxEvent::Say(name, text.clone())
++                            };
++                            world.resource_mut::<Events<ChatboxEvent>>().send(event);
+                             world
+                                 .resource_mut::<Events<WorldChatBubbleEvent>>()
+                                 .send(WorldChatBubbleEvent {
+diff --git a/src/systems/login_connection_system.rs b/src/systems/login_connection_system.rs
+index f3c4def..3619c33 100644
+--- a/src/systems/login_connection_system.rs
++++ b/src/systems/login_connection_system.rs
+@@ -1,13 +1,16 @@
+-use bevy::prelude::{Commands, EventWriter, Res, ResMut};
++use bevy::prelude::{Commands, DetectChanges, EventWriter, Local, Res, ResMut};
+ 
+ use rose_game_common::{
+     data::Password,
+-    messages::{client::ClientMessage, server::ServerMessage},
++    messages::{
++        client::ClientMessage,
++        server::{LoginError, ServerMessage},
++    },
+ };
+ use rose_network_common::ConnectionError;
+ 
+ use crate::{
+-    events::NetworkEvent,
++    events::{MessageBoxEvent, NetworkEvent},
+     resources::{
+         Account, LoginConnection, ServerList, ServerListGameServer, ServerListWorldServer,
+     },
+@@ -19,12 +22,22 @@ pub fn login_connection_system(
+     login_connection: Option<Res<LoginConnection>>,
+     mut server_list: Option<ResMut<ServerList>>,
+     mut network_events: EventWriter<NetworkEvent>,
++    mut message_box_events: EventWriter<MessageBoxEvent>,
++    mut is_joining_world: Local<bool>,
+ ) {
+     if login_connection.is_none() {
+         return;
+     }
+ 
+     let login_connection = login_connection.unwrap();
++    if login_connection.is_changed() {
++        *is_joining_world = false;
++    }
++
++    // Commands are not applied until later, so a channel list which arrives in the same frame as
++    // the login reply must be added here rather than to the ServerList resource.
++    let mut new_server_list: Option<ServerList> = None;
++    let mut failure_message = "Could not connect to the login server. Please try again.";
+     let result: Result<(), anyhow::Error> = loop {
+         match login_connection.server_message_rx.try_recv() {
+             Ok(ServerMessage::ConnectionRequestSuccess {
+@@ -60,9 +73,17 @@ pub fn login_connection_system(
+                         game_servers: Vec::new(),
+                     });
+                 }
+-                commands.insert_resource(ServerList { world_servers });
++                new_server_list = Some(ServerList { world_servers });
+             }
+             Ok(ServerMessage::LoginError { error }) => {
++                failure_message = match error {
++                    LoginError::Failed => "Login failed. Please try again.",
++                    LoginError::InvalidAccount => "This account does not exist.",
++                    LoginError::InvalidPassword => "The password is incorrect.",
++                    LoginError::AlreadyLoggedIn => {
++                        "This account is already logged in. Please wait a minute and try again."
++                    }
++                };
+                 break Err(error.into());
+             }
+             Ok(ServerMessage::ChannelList {
+@@ -77,7 +98,9 @@ pub fn login_connection_system(
+                     });
+                 }
+ 
+-                if let Some(server_list) = server_list.as_mut() {
++                if let Some(server_list) =
++                    new_server_list.as_mut().or(server_list.as_deref_mut())
++                {
+                     for world_server in server_list.world_servers.iter_mut() {
+                         if world_server.id == server_id {
+                             world_server.game_servers = game_servers;
+@@ -93,6 +116,7 @@ pub fn login_connection_system(
+                 port,
+             }) => {
+                 if let Some(account) = account.as_ref() {
++                    *is_joining_world = true;
+                     network_events.send(NetworkEvent::ConnectWorld {
+                         ip,
+                         port,
+@@ -105,11 +129,14 @@ pub fn login_connection_system(
+                 }
+             }
+             Ok(ServerMessage::JoinServerError { error }) => {
++                failure_message = "Could not join the channel. Please try again.";
+                 break Err(error.into());
+             }
+             Ok(message) => {
+                 log::warn!("Received unexpected login server message: {:#?}", message);
+             }
++            // The login server has nothing left to do once we are connecting to the world server
++            Err(crossbeam_channel::TryRecvError::Disconnected) if *is_joining_world => break Ok(()),
+             Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                 break Err(ConnectionError::ConnectionLost.into());
+             }
+@@ -117,9 +144,18 @@ pub fn login_connection_system(
+         }
+     };
+ 
++    if let Some(new_server_list) = new_server_list {
++        commands.insert_resource(new_server_list);
++    }
++
+     if let Err(error) = result {
+-        // TODO: Store error somewhere to display to user
+         log::warn!("Login server connection error: {}", error);
++        message_box_events.send(MessageBoxEvent::Show {
++            message: failure_message.to_string(),
++            modal: true,
++            ok: None,
++            cancel: None,
++        });
+         commands.remove_resource::<LoginConnection>();
+     }
+ }
+diff --git a/src/systems/login_system.rs b/src/systems/login_system.rs
+index 4284c1d..0f7451c 100644
+--- a/src/systems/login_system.rs
++++ b/src/systems/login_system.rs
+@@ -103,6 +103,9 @@ pub fn login_event_system(
+                 if matches!(*login_state, LoginState::Input) {
+                     *login_state = LoginState::WaitServerList;
+ 
++                    // Do not show the servers of a previous login while waiting for this one
++                    commands.remove_resource::<ServerList>();
++
+                     commands.insert_resource(Account {
+                         username: username.clone(),
+                         password: password.clone(),
+diff --git a/src/systems/mod.rs b/src/systems/mod.rs
+index 47691e0..3b6bc6e 100644
+--- a/src/systems/mod.rs
++++ b/src/systems/mod.rs
+@@ -12,6 +12,7 @@ mod clan_system;
+ mod client_entity_event_system;
+ mod collision_system;
+ mod command_system;
++mod connection_recovery_system;
+ mod conversation_dialog_system;
+ mod cooldown_system;
+ mod damage_digit_render_system;
+@@ -88,6 +89,7 @@ pub use collision_system::{
+     collision_height_only_system, collision_player_system, collision_player_system_join_zoin,
+ };
+ pub use command_system::command_system;
++pub use connection_recovery_system::connection_recovery_system;
+ pub use conversation_dialog_system::conversation_dialog_system;
+ pub use cooldown_system::cooldown_system;
+ pub use damage_digit_render_system::damage_digit_render_system;
+diff --git a/src/systems/name_tag_system.rs b/src/systems/name_tag_system.rs
+index 7777082..49284af 100644
+--- a/src/systems/name_tag_system.rs
++++ b/src/systems/name_tag_system.rs
+@@ -257,7 +257,11 @@ fn get_name_tag_cache_key(
+             object.team,
+         )
+     } else if get_npc_union_store_label(game_data, object).is_some() {
+-        format!("{}\n{}", UNION_SHOP_LABEL, object.name.name)
++        format!(
++            "{}\n{}",
++            crate::localization::tr(UNION_SHOP_LABEL),
++            object.name.name
++        )
+     } else if let Some(store) = object.personal_store {
+         store.title.clone()
+     } else if let Some(clan_membership) = &object.clan_membership {
+@@ -375,7 +379,7 @@ fn create_pending_nametag(
+                 job.push(']');
+                 let name = name.trim();
+                 let mut layout_job = if let Some(union_shop_label) = union_shop_label {
+-                    let mut union_shop_label = union_shop_label.to_string();
++                    let mut union_shop_label = crate::localization::tr(union_shop_label).into_owned();
+                     union_shop_label.push('\n');
+ 
+                     egui::epaint::text::LayoutJob::single_section(
+@@ -409,7 +413,7 @@ fn create_pending_nametag(
+                 layout_job
+             } else {
+                 let mut layout_job = if let Some(union_shop_label) = union_shop_label {
+-                    let mut union_shop_label = union_shop_label.to_string();
++                    let mut union_shop_label = crate::localization::tr(union_shop_label).into_owned();
+                     union_shop_label.push('\n');
+ 
+                     egui::epaint::text::LayoutJob::single_section(
+diff --git a/src/systems/network_thread_system.rs b/src/systems/network_thread_system.rs
+index 33cba1c..7ae7177 100644
+--- a/src/systems/network_thread_system.rs
++++ b/src/systems/network_thread_system.rs
+@@ -25,7 +25,7 @@ pub fn network_thread_system(
+                     crossbeam_channel::unbounded::<ServerMessage>();
+                 let (client_message_tx, client_message_rx) =
+                     tokio::sync::mpsc::unbounded_channel::<ClientMessage>();
+-                let server_address = format!("{}:{}", ip, port).parse().unwrap();
++                let server_address = format!("{}:{}", ip, port);
+ 
+                 network_thread
+                     .control_tx
+@@ -52,7 +52,7 @@ pub fn network_thread_system(
+                     crossbeam_channel::unbounded::<ServerMessage>();
+                 let (client_message_tx, client_message_rx) =
+                     tokio::sync::mpsc::unbounded_channel::<ClientMessage>();
+-                let server_address = format!("{}:{}", ip, port).parse().unwrap();
++                let server_address = format!("{}:{}", ip, port);
+ 
+                 network_thread
+                     .control_tx
+@@ -84,7 +84,7 @@ pub fn network_thread_system(
+                     crossbeam_channel::unbounded::<ServerMessage>();
+                 let (client_message_tx, client_message_rx) =
+                     tokio::sync::mpsc::unbounded_channel::<ClientMessage>();
+-                let server_address = format!("{}:{}", ip, port).parse().unwrap();
++                let server_address = format!("{}:{}", ip, port);
+ 
+                 network_thread
+                     .control_tx
+diff --git a/src/systems/world_connection_system.rs b/src/systems/world_connection_system.rs
+index c97b097..465f50b 100644
+--- a/src/systems/world_connection_system.rs
++++ b/src/systems/world_connection_system.rs
+@@ -4,8 +4,8 @@ use rose_game_common::messages::{client::ClientMessage, server::ServerMessage};
+ use rose_network_common::ConnectionError;
+ 
+ use crate::{
+-    events::{NetworkEvent, WorldConnectionEvent},
+-    resources::{Account, AppState, CharacterList, WorldConnection},
++    events::{MessageBoxEvent, NetworkEvent, WorldConnectionEvent},
++    resources::{Account, AppState, CharacterList, LoginConnection, WorldConnection},
+ };
+ 
+ pub fn world_connection_system(
+@@ -16,6 +16,7 @@ pub fn world_connection_system(
+     mut app_state_next: ResMut<NextState<AppState>>,
+     mut network_events: EventWriter<NetworkEvent>,
+     mut world_connection_events: EventWriter<WorldConnectionEvent>,
++    mut message_box_events: EventWriter<MessageBoxEvent>,
+ ) {
+     let world_connection = if let Some(world_connection) = world_connection {
+         world_connection
+@@ -29,6 +30,7 @@ pub fn world_connection_system(
+         return;
+     };
+ 
++    let mut failure_message = "Lost connection to the world server. Please log in again.";
+     let result: Result<(), anyhow::Error> = loop {
+         match world_connection.server_message_rx.try_recv() {
+             Ok(ServerMessage::ConnectionRequestSuccess {
+@@ -66,6 +68,7 @@ pub fn world_connection_system(
+                 });
+             }
+             Ok(ServerMessage::SelectCharacterError) => {
++                failure_message = "Could not enter the game with this character. Please log in again.";
+                 break Err(ConnectionError::ConnectionLost.into());
+             }
+             Ok(ServerMessage::CreateCharacterSuccess { character_slot }) => {
+@@ -97,8 +100,25 @@ pub fn world_connection_system(
+     };
+ 
+     if let Err(error) = result {
+-        // TODO: Store error somewhere to display to user
+         log::warn!("World server connection error: {}", error);
+         commands.remove_resource::<WorldConnection>();
++
++        match app_state_current.get() {
++            // Losing the login connection returns the login screen to entering an account
++            AppState::GameLogin => {
++                failure_message = "Could not connect to the world server. Please try again.";
++                commands.remove_resource::<LoginConnection>();
++            }
++            AppState::GameCharacterSelect => {}
++            // Playing only depends on the game server
++            _ => return,
++        }
++
++        message_box_events.send(MessageBoxEvent::Show {
++            message: failure_message.to_string(),
++            modal: true,
++            ok: None,
++            cancel: None,
++        });
+     }
+ }
+diff --git a/src/text_input/character_name.rs b/src/text_input/character_name.rs
+new file mode 100644
+index 0000000..8669c27
+--- /dev/null
++++ b/src/text_input/character_name.rs
+@@ -0,0 +1,116 @@
++//! Character name rules, the same as `valid_new_character` of the server.
++
++use super::{compose_hangul, TextLimit};
++
++pub const NAME_LIMIT: TextLimit = TextLimit::chars(MAX_CHARS);
++
++const MAX_CHARS: usize = 20;
++const MIN_CHARS: usize = 4;
++const MIN_CHARS_KOREAN: usize = 2;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum NameError {
++    Length,
++    UnfinishedKorean,
++    Character,
++    Reserved,
++}
++
++impl NameError {
++    pub fn message(self, korean: bool) -> &'static str {
++        match (self, korean) {
++            (Self::Length, true) => {
++                "이름은 한글을 넣으면 2~20자, 영문과 숫자만 쓰면 4~20자로 지어 주세요."
++            }
++            (Self::Length, false) => {
++                "Names need 4 to 20 characters, or 2 to 20 with Korean letters."
++            }
++            (Self::UnfinishedKorean, true) => {
++                "ㄱ, ㅏ처럼 완성되지 않은 글자는 이름에 쓸 수 없습니다."
++            }
++            (Self::UnfinishedKorean, false) => "Names need complete Korean syllables.",
++            (Self::Character, true) => {
++                "이름에는 한글, 영문, 숫자, _, -만 쓸 수 있습니다. 띄어쓰기는 안 됩니다."
++            }
++            (Self::Character, false) => {
++                "Names can only have Korean, English letters, digits, _ and -."
++            }
++            (Self::Reserved, true) => "쓸 수 없는 이름입니다. 다른 이름을 지어 주세요.",
++            (Self::Reserved, false) => "This name cannot be used.",
++        }
++    }
++}
++
++/// Returns the name to send to the server.
++pub fn validate_character_name(input: &str) -> Result<String, NameError> {
++    let name = compose_hangul(input.trim());
++    let is_syllable = |c: char| ('가'..='힣').contains(&c);
++
++    if name.chars().any(is_jamo) {
++        return Err(NameError::UnfinishedKorean);
++    }
++    if !name
++        .chars()
++        .all(|c| c.is_ascii_alphanumeric() || is_syllable(c) || c == '_' || c == '-')
++    {
++        return Err(NameError::Character);
++    }
++
++    let min = if name.chars().any(is_syllable) {
++        MIN_CHARS_KOREAN
++    } else {
++        MIN_CHARS
++    };
++    if !(min..=MAX_CHARS).contains(&name.chars().count()) {
++        return Err(NameError::Length);
++    }
++    if name.chars().all(|c| c == '_' || c == '-') {
++        return Err(NameError::Character);
++    }
++
++    // The server stores characters in files of the same name
++    let upper = name.to_ascii_uppercase();
++    if upper.len() == 4
++        && (upper.starts_with("COM") || upper.starts_with("LPT"))
++        && upper.ends_with(|c: char| c.is_ascii_digit())
++    {
++        return Err(NameError::Reserved);
++    }
++
++    Ok(name)
++}
++
++fn is_jamo(c: char) -> bool {
++    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}')
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn accepts_the_lengths_of_the_server() {
++        for name in ["한글", "가a", "Abcd", "a_-1", &"가".repeat(20), &"a".repeat(20)] {
++            assert_eq!(validate_character_name(name).as_deref(), Ok(name));
++        }
++        for name in ["", "가", "abc", &"가".repeat(21), &"a".repeat(21)] {
++            assert_eq!(validate_character_name(name), Err(NameError::Length), "{name}");
++        }
++    }
++
++    #[test]
++    fn rejects_characters_the_server_rejects() {
++        for name in ["한 글", "한글!", "a/bcd", "漢字이름", "____", "ab.cd", "가\u{200b}나"] {
++            assert_eq!(validate_character_name(name), Err(NameError::Character), "{name}");
++        }
++        assert_eq!(validate_character_name("한ㄱ"), Err(NameError::UnfinishedKorean));
++        assert_eq!(validate_character_name("com1"), Err(NameError::Reserved));
++    }
++
++    #[test]
++    fn cleans_the_name() {
++        assert_eq!(validate_character_name(" 한글 ").as_deref(), Ok("한글"));
++        let decomposed = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
++        assert_eq!(validate_character_name(decomposed).as_deref(), Ok("한글"));
++    }
++}
+diff --git a/src/text_input/composition.rs b/src/text_input/composition.rs
+new file mode 100644
+index 0000000..650ee64
+--- /dev/null
++++ b/src/text_input/composition.rs
+@@ -0,0 +1,318 @@
++//! Turns the IME events of one frame into egui events.
++//!
++//! egui keeps the text being composed inside the edited string as a selection,
++//! which every update replaces. This makes the order of events significant.
++
++use bevy_egui::egui::{Event, Key};
++
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub enum ImeInput {
++    Enabled,
++    Preedit(String),
++    Commit(String),
++    Disabled,
++}
++
++#[derive(Default)]
++pub struct Composer {
++    active: Option<String>,
++    /// The composing text was already kept in place, so whatever the IME still
++    /// says about it must be ignored or the syllable would appear twice.
++    discarding: bool,
++}
++
++impl Composer {
++    pub fn is_composing(&self) -> bool {
++        self.active.is_some()
++    }
++
++    /// Keep the composing text where it is and ignore the rest of the composition.
++    /// Returns true when there was something being composed.
++    pub fn finish_in_place(&mut self) -> bool {
++        let was_composing = self.active.take().is_some();
++        self.discarding |= was_composing;
++        was_composing
++    }
++
++    /// Follow the IME while no text box can receive its text.
++    pub fn observe(&mut self, inputs: &[ImeInput]) {
++        self.convert(inputs, &mut Vec::new());
++        self.active = None;
++    }
++
++    /// Merge the IME events of this frame into the egui events of this frame.
++    ///
++    /// Bevy does not tell the order between IME and keyboard events. Everything up to
++    /// the last commit goes first, as the key which ended the composition (Enter, Space)
++    /// follows the commit. A composition which is still open goes last.
++    pub fn apply(&mut self, inputs: &[ImeInput], events: &mut Vec<Event>) {
++        let was_composing = self.is_composing();
++        let committed = inputs
++            .iter()
++            .rposition(|input| matches!(input, ImeInput::Commit(_)))
++            .map_or(0, |index| index + 1);
++
++        if was_composing && committed == 0 {
++            // These keys edit the composition inside the IME, some platforms report them too
++            events.retain(|event| !is_pressed_edit_key(event));
++        }
++
++        let mut merged = Vec::with_capacity(events.len() + inputs.len() * 2);
++        self.convert(&inputs[..committed], &mut merged);
++        merged.append(events);
++        self.convert(&inputs[committed..], &mut merged);
++        *events = merged;
++    }
++
++    fn convert(&mut self, inputs: &[ImeInput], out: &mut Vec<Event>) {
++        for input in inputs {
++            match input {
++                ImeInput::Enabled => self.discarding = false,
++                ImeInput::Preedit(_) if self.discarding => {}
++                ImeInput::Preedit(text) if text.is_empty() => {
++                    // Without a composition this would delete the text selected by the user
++                    if self.active.take().is_some() {
++                        out.push(Event::CompositionUpdate(String::new()));
++                    }
++                }
++                ImeInput::Preedit(text) => {
++                    if self.active.is_none() {
++                        out.push(Event::CompositionStart);
++                    }
++                    out.push(Event::CompositionUpdate(text.clone()));
++                    self.active = Some(text.clone());
++                }
++                ImeInput::Commit(_) if self.discarding => self.discarding = false,
++                ImeInput::Commit(text) => {
++                    let was_composing = self.active.take().is_some();
++                    if !text.is_empty() {
++                        // egui ignores an end without a start
++                        out.push(Event::CompositionStart);
++                        out.push(Event::CompositionEnd(text.clone()));
++                    } else if was_composing {
++                        out.push(Event::CompositionUpdate(String::new()));
++                    }
++                }
++                ImeInput::Disabled => {
++                    self.discarding = false;
++                    if let Some(text) = self.active.take() {
++                        out.push(Event::CompositionEnd(text));
++                    }
++                }
++            }
++        }
++    }
++}
++
++fn is_pressed_edit_key(event: &Event) -> bool {
++    matches!(
++        event,
++        Event::Key {
++            key: Key::Backspace
++                | Key::Delete
++                | Key::ArrowLeft
++                | Key::ArrowRight
++                | Key::ArrowUp
++                | Key::ArrowDown
++                | Key::Home
++                | Key::End,
++            pressed: true,
++            ..
++        }
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use bevy_egui::egui;
++
++    use super::*;
++    use crate::text_input::{collapse_selection, LimitedText, TextLimit};
++
++    /// A real egui text box, fed the same way as the game does it
++    struct TextBox {
++        ctx: egui::Context,
++        composer: Composer,
++        text: String,
++        limit: TextLimit,
++        lost_focus: bool,
++    }
++
++    fn id() -> egui::Id {
++        egui::Id::new("text_box")
++    }
++
++    fn preedit(text: &str) -> ImeInput {
++        ImeInput::Preedit(text.into())
++    }
++
++    fn commit(text: &str) -> [ImeInput; 2] {
++        // Windows and macOS both clear the preedit right before the commit
++        [preedit(""), ImeInput::Commit(text.into())]
++    }
++
++    fn key(key: Key) -> Event {
++        Event::Key {
++            key,
++            pressed: true,
++            repeat: false,
++            modifiers: egui::Modifiers::NONE,
++        }
++    }
++
++    impl TextBox {
++        fn new(text: &str, limit: TextLimit) -> Self {
++            let mut text_box = Self {
++                ctx: egui::Context::default(),
++                composer: Composer::default(),
++                text: text.into(),
++                limit,
++                lost_focus: false,
++            };
++            text_box.frame(&[], vec![]);
++            text_box.ctx.memory_mut(|memory| memory.request_focus(id()));
++            text_box.frame(&[], vec![]);
++            text_box.frame(&[], vec![key(Key::End)]);
++            text_box
++        }
++
++        fn frame(&mut self, inputs: &[ImeInput], mut events: Vec<Event>) {
++            self.composer.apply(inputs, &mut events);
++            self.run(events);
++        }
++
++        fn run(&mut self, events: Vec<Event>) {
++            let input = egui::RawInput {
++                events,
++                ..Default::default()
++            };
++            let (text, limit) = (&mut self.text, self.limit);
++            let mut lost_focus = false;
++            let _ = self.ctx.run(input, |ctx| {
++                egui::CentralPanel::default().show(ctx, |ui| {
++                    let mut buffer = LimitedText::new(text, limit, false);
++                    let response = ui.add(egui::TextEdit::singleline(&mut buffer).id(id()));
++                    lost_focus = response.lost_focus();
++                });
++            });
++            self.lost_focus = lost_focus;
++        }
++    }
++
++    #[test]
++    fn composes_syllables() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        for (composing, expected) in [("ㅎ", "ㅎ"), ("하", "하"), ("한", "한")] {
++            text_box.frame(&[preedit(composing)], vec![]);
++            assert_eq!(text_box.text, expected);
++        }
++        let [clear, end] = commit("한");
++        text_box.frame(&[clear, end, preedit("ㄱ")], vec![]);
++        assert_eq!(text_box.text, "한ㄱ");
++        text_box.frame(&[preedit("그")], vec![]);
++        text_box.frame(&[preedit("글")], vec![]);
++        text_box.frame(&commit("글"), vec![]);
++        assert_eq!(text_box.text, "한글");
++    }
++
++    #[test]
++    fn enter_in_the_commit_frame_keeps_the_last_syllable_once() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[preedit("녕")], vec![]);
++        text_box.frame(&commit("녕"), vec![key(Key::Enter)]);
++        assert_eq!(text_box.text, "녕");
++        assert!(text_box.lost_focus);
++    }
++
++    #[test]
++    fn enter_before_the_commit_keeps_the_last_syllable_once() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[preedit("녕")], vec![]);
++        text_box.frame(&[], vec![key(Key::Enter)]);
++        assert!(text_box.lost_focus);
++        text_box.composer.finish_in_place();
++        text_box.composer.observe(&commit("녕"));
++        assert_eq!(text_box.text, "녕");
++        assert!(!text_box.composer.discarding);
++    }
++
++    #[test]
++    fn space_follows_the_committed_syllable() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[preedit("안")], vec![]);
++        text_box.frame(&commit("안"), vec![Event::Text(" ".into())]);
++        assert_eq!(text_box.text, "안 ");
++    }
++
++    #[test]
++    fn backspace_takes_the_composition_apart_and_then_deletes_whole_syllables() {
++        let mut text_box = TextBox::new("가", TextLimit::CHAT);
++        text_box.frame(&[preedit("한")], vec![]);
++        text_box.frame(&[preedit("하")], vec![key(Key::Backspace)]);
++        assert_eq!(text_box.text, "가하");
++        text_box.frame(&[preedit("ㅎ")], vec![]);
++        text_box.frame(&[preedit("")], vec![key(Key::Backspace)]);
++        assert_eq!(text_box.text, "가");
++        text_box.frame(&[], vec![key(Key::Backspace)]);
++        assert_eq!(text_box.text, "");
++    }
++
++    #[test]
++    fn switching_between_korean_and_english() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[], vec![Event::Text("a".into())]);
++        text_box.frame(&[ImeInput::Enabled, preedit("나")], vec![]);
++        text_box.frame(&commit("나"), vec![]);
++        text_box.frame(&[ImeInput::Disabled], vec![Event::Text("b".into())]);
++        assert_eq!(text_box.text, "a나b");
++    }
++
++    #[test]
++    fn disabling_the_ime_keeps_the_open_syllable() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[preedit("나")], vec![]);
++        text_box.frame(&[ImeInput::Disabled], vec![]);
++        text_box.frame(&[], vec![Event::Text("b".into())]);
++        assert_eq!(text_box.text, "나b");
++    }
++
++    #[test]
++    fn finishing_in_place_does_not_repeat_the_syllable() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[preedit("하")], vec![]);
++        assert!(text_box.composer.finish_in_place());
++        collapse_selection(&text_box.ctx, id());
++        text_box.frame(&commit("하"), vec![]);
++        assert_eq!(text_box.text, "하");
++        text_box.frame(&[ImeInput::Enabled, preedit("나")], vec![]);
++        text_box.frame(&commit("나"), vec![]);
++        assert_eq!(text_box.text, "하나");
++    }
++
++    #[test]
++    fn empty_preedit_does_not_delete_a_selection() {
++        let mut composer = Composer::default();
++        let mut events = vec![];
++        composer.apply(&[ImeInput::Enabled, preedit("")], &mut events);
++        assert!(events.is_empty());
++    }
++
++    #[test]
++    fn composing_at_the_limit_never_splits_a_syllable() {
++        let mut text_box = TextBox::new("가", TextLimit { bytes: 7, chars: 100 });
++        for composing in ["ㄴ", "나", "난"] {
++            text_box.frame(&[preedit(composing)], vec![]);
++        }
++        text_box.frame(&commit("난"), vec![]);
++        text_box.frame(&[preedit("다")], vec![]);
++        text_box.frame(&commit("다"), vec![]);
++        assert_eq!(text_box.text, "가난");
++    }
++
++    #[test]
++    fn pasting_replaces_line_breaks() {
++        let mut text_box = TextBox::new("", TextLimit::CHAT);
++        text_box.frame(&[], vec![Event::Text("안녕\r\n하세요\n".into())]);
++        assert_eq!(text_box.text, "안녕 하세요");
++    }
++}
+diff --git a/src/text_input/limited_text.rs b/src/text_input/limited_text.rs
+new file mode 100644
+index 0000000..362caab
+--- /dev/null
++++ b/src/text_input/limited_text.rs
+@@ -0,0 +1,185 @@
++//! Text buffer for text boxes which limits what can be typed or pasted.
++
++use std::ops::Range;
++
++use bevy_egui::egui::TextBuffer;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct TextLimit {
++    /// Length in UTF-8 bytes, a Korean syllable takes 3
++    pub bytes: usize,
++    pub chars: usize,
++}
++
++impl TextLimit {
++    /// The server silently drops chat longer than 768 bytes
++    pub const CHAT: Self = Self {
++        bytes: 768,
++        chars: usize::MAX,
++    };
++
++    pub const fn chars(chars: usize) -> Self {
++        Self {
++            bytes: usize::MAX,
++            chars,
++        }
++    }
++}
++
++pub struct LimitedText<'a> {
++    text: &'a mut String,
++    limit: TextLimit,
++    multiline: bool,
++}
++
++impl<'a> LimitedText<'a> {
++    pub fn new(text: &'a mut String, limit: TextLimit, multiline: bool) -> Self {
++        Self {
++            text,
++            limit,
++            multiline,
++        }
++    }
++}
++
++impl TextBuffer for LimitedText<'_> {
++    fn is_mutable(&self) -> bool {
++        true
++    }
++
++    fn as_str(&self) -> &str {
++        self.text
++    }
++
++    fn insert_text(&mut self, text: &str, char_index: usize) -> usize {
++        let mut bytes_left = self.limit.bytes.saturating_sub(self.text.len());
++        let chars_left = self.limit.chars.saturating_sub(self.text.chars().count());
++
++        let clean: String = clean_text(text, self.multiline)
++            .chars()
++            .take(chars_left)
++            .take_while(|c| {
++                let fits = c.len_utf8() <= bytes_left;
++                bytes_left = bytes_left.saturating_sub(c.len_utf8());
++                fits
++            })
++            .collect();
++
++        let byte_index = self.byte_index_from_char_index(char_index);
++        self.text.insert_str(byte_index, &clean);
++        clean.chars().count()
++    }
++
++    fn delete_char_range(&mut self, char_range: Range<usize>) {
++        TextBuffer::delete_char_range(self.text, char_range)
++    }
++
++    fn clear(&mut self) {
++        self.text.clear();
++    }
++
++    fn replace(&mut self, text: &str) {
++        // Used by undo, the text was accepted before
++        *self.text = text.to_owned();
++    }
++}
++
++fn clean_text(text: &str, multiline: bool) -> String {
++    let text: String = text.replace("\r\n", "\n").as_str().replace('\r', "\n");
++    let text = if multiline {
++        text
++    } else {
++        text.trim_end_matches('\n').replace(['\n', '\t'], " ")
++    };
++    compose_hangul(&text)
++        .chars()
++        .filter(|c| !c.is_control() || (multiline && *c == '\n'))
++        .collect()
++}
++
++/// Join decomposed Korean, which is what text copied from macOS file names looks like.
++pub fn compose_hangul(text: &str) -> String {
++    const SYLLABLE: u32 = 0xAC00;
++    const LEAD: u32 = 0x1100;
++    const VOWEL: u32 = 0x1161;
++    const TAIL: u32 = 0x11A7;
++
++    let mut out = String::with_capacity(text.len());
++    for c in text.chars() {
++        let code = c as u32;
++        let joined = out.chars().next_back().and_then(|last| {
++            let last = last as u32;
++            if (LEAD..LEAD + 19).contains(&last) && (VOWEL..VOWEL + 21).contains(&code) {
++                char::from_u32(SYLLABLE + ((last - LEAD) * 21 + (code - VOWEL)) * 28)
++            } else if (SYLLABLE..SYLLABLE + 11172).contains(&last)
++                && (last - SYLLABLE) % 28 == 0
++                && (TAIL + 1..TAIL + 28).contains(&code)
++            {
++                char::from_u32(last + (code - TAIL))
++            } else {
++                None
++            }
++        });
++        if let Some(joined) = joined {
++            out.pop();
++            out.push(joined);
++        } else {
++            out.push(c);
++        }
++    }
++    out
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn insert(initial: &str, text: &str, at: usize, limit: TextLimit) -> (String, usize) {
++        let mut buffer = initial.to_string();
++        let count = LimitedText::new(&mut buffer, limit, false).insert_text(text, at);
++        (buffer, count)
++    }
++
++    #[test]
++    fn stops_at_a_whole_character() {
++        let limit = |bytes| TextLimit { bytes, chars: 99 };
++        assert_eq!(insert("", "한글", 0, limit(5)), ("한".into(), 1));
++        assert_eq!(insert("", "한글", 0, limit(6)), ("한글".into(), 2));
++        // Nothing after the character which did not fit, even if it would fit
++        assert_eq!(insert("", "a한b", 0, limit(3)), ("a".into(), 1));
++        assert_eq!(insert("한글", "가", 1, limit(9)), ("한가글".into(), 1));
++        assert_eq!(insert("한글", "a", 1, limit(3)), ("한글".into(), 0));
++    }
++
++    #[test]
++    fn limits_characters() {
++        let text = "가".repeat(25);
++        assert_eq!(insert("", &text, 0, TextLimit::chars(20)).0.chars().count(), 20);
++    }
++
++    #[test]
++    fn longest_chat_is_accepted_by_the_server() {
++        let (text, _) = insert("", &"가".repeat(1000), 0, TextLimit::CHAT);
++        assert_eq!((text.len(), text.chars().count()), (768, 256));
++    }
++
++    #[test]
++    fn removes_control_characters() {
++        assert_eq!(clean_text("가\u{0}\u{7}나\t다\r\n", false), "가나 다");
++        assert_eq!(clean_text("가\r\n나", true), "가\n나");
++    }
++
++    #[test]
++    fn joins_decomposed_korean() {
++        let decomposed = "\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}";
++        assert_eq!(compose_hangul(decomposed), "한글");
++        assert_eq!(compose_hangul("한글 abc ㅋㅋ"), "한글 abc ㅋㅋ");
++    }
++
++    #[test]
++    fn deletes_by_character() {
++        let mut text = "한글a".to_string();
++        LimitedText::new(&mut text, TextLimit::CHAT, false).delete_char_range(1..2);
++        assert_eq!(text, "한a");
++    }
++}
+diff --git a/src/text_input/mod.rs b/src/text_input/mod.rs
+new file mode 100644
+index 0000000..81589e7
+--- /dev/null
++++ b/src/text_input/mod.rs
+@@ -0,0 +1,289 @@
++//! Korean (IME) input for the text boxes of the game.
++//!
++//! winit only talks to the IME when it is enabled for the window, and `bevy_egui`
++//! does not pass its events on to egui. Both are done here. The IME stays off unless
++//! a text box is focused, so hotkeys keep working in Korean mode.
++
++mod character_name;
++mod composition;
++mod limited_text;
++
++pub use character_name::{validate_character_name, NameError, NAME_LIMIT};
++pub use composition::{Composer, ImeInput};
++pub use limited_text::{compose_hangul, LimitedText, TextLimit};
++
++use bevy::{
++    prelude::{
++        App, Entity, EventReader, IntoSystemConfigs, Plugin, PostUpdate, PreUpdate, Query, Res,
++        ResMut, Resource, State, Vec2, With,
++    },
++    window::{Ime, PrimaryWindow, Window},
++};
++use bevy_egui::{
++    egui::{self, text_edit::CCursorRange, widgets::text_edit::TextEditState},
++    EguiContext, EguiInput, EguiOutput, EguiSet, EguiSettings,
++};
++
++use crate::resources::AppState;
++
++pub struct TextInputPlugin;
++
++impl Plugin for TextInputPlugin {
++    fn build(&self, app: &mut App) {
++        app.init_resource::<TextInputState>()
++            .add_systems(
++                PreUpdate,
++                forward_ime_events_system
++                    .after(EguiSet::ProcessInput)
++                    .before(EguiSet::BeginFrame),
++            )
++            .add_systems(
++                PostUpdate,
++                update_window_ime_system.after(EguiSet::ProcessOutput),
++            );
++    }
++}
++
++#[derive(Default, Resource)]
++struct TextInputState {
++    composer: Composer,
++    focus: Option<egui::Id>,
++    /// Turn the IME off for one frame to make it drop its composition
++    restart: bool,
++}
++
++/// Keep the IME off while this text box is focused, for passwords and numbers.
++pub fn suppress_ime(ctx: &egui::Context, text_box: egui::Id) {
++    ctx.data_mut(|data| data.insert_temp(suppressed_key(), text_box));
++}
++
++fn suppressed_key() -> egui::Id {
++    egui::Id::new("text_input_suppressed_ime")
++}
++
++/// Unselect the composing text, otherwise the next key would replace it.
++fn collapse_selection(ctx: &egui::Context, text_box: egui::Id) {
++    if let Some(mut state) = TextEditState::load(ctx, text_box) {
++        if let Some(range) = state.ccursor_range() {
++            state.set_ccursor_range(Some(CCursorRange::one(range.primary)));
++            state.store(ctx, text_box);
++        }
++    }
++}
++
++fn forward_ime_events_system(
++    mut state: ResMut<TextInputState>,
++    mut ime_events: EventReader<Ime>,
++    mut query_window: Query<(Entity, &mut EguiContext, &mut EguiInput), With<PrimaryWindow>>,
++) {
++    let Ok((window_entity, mut egui_context, mut egui_input)) = query_window.get_single_mut()
++    else {
++        ime_events.clear();
++        return;
++    };
++    let ctx = egui_context.get_mut();
++
++    let inputs: Vec<ImeInput> = ime_events
++        .iter()
++        .filter_map(|event| match event {
++            Ime::Preedit { window, value, .. } if *window == window_entity => {
++                Some(ImeInput::Preedit(value.clone()))
++            }
++            Ime::Commit { window, value } if *window == window_entity => {
++                Some(ImeInput::Commit(value.clone()))
++            }
++            Ime::Enabled { window } if *window == window_entity => Some(ImeInput::Enabled),
++            Ime::Disabled { window } if *window == window_entity => Some(ImeInput::Disabled),
++            _ => None,
++        })
++        .collect();
++
++    let focus = ctx.memory(|memory| memory.focus());
++    let previous_focus = std::mem::replace(&mut state.focus, focus);
++    if previous_focus != focus && state.composer.finish_in_place() {
++        state.restart = true;
++        if let Some(previous_focus) = previous_focus {
++            collapse_selection(ctx, previous_focus);
++        }
++    }
++
++    let Some(focus) = focus else {
++        state.composer.observe(&inputs);
++        return;
++    };
++
++    // egui moves the cursor before it looks at composition events, so after a click
++    // they would insert the syllable a second time at the new position.
++    let clicked = egui_input.events.iter().any(|event| {
++        matches!(
++            event,
++            egui::Event::PointerButton { pressed: true, .. }
++                | egui::Event::Touch {
++                    phase: egui::TouchPhase::Start,
++                    ..
++                }
++        )
++    });
++    if clicked && state.composer.finish_in_place() {
++        state.restart = true;
++        collapse_selection(ctx, focus);
++        state.composer.observe(&inputs);
++        return;
++    }
++
++    state.composer.apply(&inputs, &mut egui_input.events);
++}
++
++fn update_window_ime_system(
++    mut state: ResMut<TextInputState>,
++    app_state: Option<Res<State<AppState>>>,
++    egui_settings: Res<EguiSettings>,
++    mut query_window: Query<(&mut Window, &mut EguiContext, &EguiOutput), With<PrimaryWindow>>,
++) {
++    let Ok((mut window, mut egui_context, egui_output)) = query_window.get_single_mut() else {
++        return;
++    };
++    let ctx = egui_context.get_mut();
++
++    let focus = ctx.memory(|memory| memory.focus());
++    let suppressed = ctx.data(|data| data.get_temp::<egui::Id>(suppressed_key()));
++    let is_login = app_state.map_or(false, |state| *state.get() == AppState::GameLogin);
++
++    // egui only reports the text cursor while an editable text box is focused
++    let cursor = egui_output
++        .platform_output
++        .text_cursor_pos
++        .filter(|_| focus.is_some() && focus != suppressed && !is_login);
++
++    let enabled = cursor.is_some() && !std::mem::take(&mut state.restart);
++    if window.ime_enabled != enabled {
++        window.ime_enabled = enabled;
++    }
++
++    if let Some(cursor) = cursor {
++        let position = Vec2::new(cursor.x, cursor.y) * egui_settings.scale_factor as f32;
++        if window.ime_position != position {
++            window.ime_position = position;
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use bevy::prelude::{Events, Update};
++
++    use super::*;
++
++    #[derive(Resource, Default)]
++    struct Typed(String);
++
++    /// Draws one text box in the window, `run_frame` stands in for the systems of `bevy_egui`
++    fn test_app() -> (App, Entity) {
++        let mut app = App::new();
++        app.add_event::<Ime>()
++            .init_resource::<EguiSettings>()
++            .init_resource::<TextInputState>()
++            .init_resource::<Typed>()
++            .add_systems(PreUpdate, forward_ime_events_system)
++            .add_systems(
++                Update,
++                |mut typed: ResMut<Typed>,
++                 mut query: Query<(&mut EguiContext, &mut EguiInput, &mut EguiOutput)>| {
++                    let (mut ctx, mut input, mut output) = query.single_mut();
++                    let id = egui::Id::new("text_box");
++                    let full_output = ctx.get_mut().run(input.0.take(), |ctx| {
++                        egui::CentralPanel::default().show(ctx, |ui| {
++                            ui.add(egui::TextEdit::singleline(&mut typed.0).id(id));
++                        });
++                    });
++                    output.platform_output = full_output.platform_output;
++                },
++            )
++            .add_systems(PostUpdate, update_window_ime_system);
++        let window = app
++            .world
++            .spawn((
++                Window::default(),
++                PrimaryWindow,
++                EguiContext::default(),
++                EguiInput::default(),
++                EguiOutput::default(),
++            ))
++            .id();
++        app.update();
++        (app, window)
++    }
++
++    fn focus(app: &mut App, window: Entity) {
++        let mut ctx = app.world.get_mut::<EguiContext>(window).unwrap();
++        ctx.get_mut()
++            .memory_mut(|memory| memory.request_focus(egui::Id::new("text_box")));
++        app.update();
++        app.update();
++    }
++
++    fn preedit(app: &mut App, window: Entity, value: &str) {
++        app.world.resource_mut::<Events<Ime>>().send(Ime::Preedit {
++            window,
++            value: value.into(),
++            cursor: None,
++        });
++    }
++
++    fn ime_enabled(app: &App, window: Entity) -> bool {
++        app.world.get::<Window>(window).unwrap().ime_enabled
++    }
++
++    #[test]
++    fn ime_is_only_enabled_for_a_focused_text_box() {
++        let (mut app, window) = test_app();
++        assert!(!ime_enabled(&app, window));
++        focus(&mut app, window);
++        assert!(ime_enabled(&app, window));
++
++        let ctx = app.world.get_mut::<EguiContext>(window).unwrap().get_mut().clone();
++        suppress_ime(&ctx, egui::Id::new("text_box"));
++        app.update();
++        assert!(!ime_enabled(&app, window));
++    }
++
++    #[test]
++    fn window_ime_events_reach_the_text_box() {
++        let (mut app, window) = test_app();
++        focus(&mut app, window);
++        preedit(&mut app, window, "하");
++        app.update();
++        preedit(&mut app, window, "한");
++        app.update();
++        assert_eq!(app.world.resource::<Typed>().0, "한");
++    }
++
++    #[test]
++    fn clicking_while_composing_does_not_repeat_the_syllable() {
++        let (mut app, window) = test_app();
++        focus(&mut app, window);
++        preedit(&mut app, window, "한");
++        app.update();
++
++        let pos = egui::pos2(12.0, 14.0);
++        let mut input = app.world.get_mut::<EguiInput>(window).unwrap();
++        input.events.push(egui::Event::PointerMoved(pos));
++        input.events.push(egui::Event::PointerButton {
++            pos,
++            button: egui::PointerButton::Primary,
++            pressed: true,
++            modifiers: egui::Modifiers::NONE,
++        });
++        preedit(&mut app, window, "");
++        app.world.resource_mut::<Events<Ime>>().send(Ime::Commit {
++            window,
++            value: "한".into(),
++        });
++        app.update();
++        assert_eq!(app.world.resource::<Typed>().0, "한");
++        assert!(!ime_enabled(&app, window), "restarts the IME");
++        app.update();
++        assert!(ime_enabled(&app, window));
++        assert_eq!(app.world.resource::<Typed>().0, "한");
++    }
++}
+diff --git a/src/ui/ui_character_create_system.rs b/src/ui/ui_character_create_system.rs
+index a7c0d60..cb6b1e2 100644
+--- a/src/ui/ui_character_create_system.rs
++++ b/src/ui/ui_character_create_system.rs
+@@ -12,7 +12,9 @@ use rose_game_common::{
+ 
+ use crate::{
+     animation::CameraAnimation,
++    events::MessageBoxEvent,
+     resources::{CharacterSelectState, UiResources, WorldConnection},
++    text_input::{validate_character_name, NAME_LIMIT},
+     ui::{
+         widgets::{DataBindings, Dialog, DrawText},
+         UiSoundEvent,
+@@ -84,6 +86,7 @@ pub fn ui_character_create_system(
+     mut commands: Commands,
+     mut ui_state: Local<UiCharacterCreateState>,
+     mut ui_sound_events: EventWriter<UiSoundEvent>,
++    mut message_box_events: EventWriter<MessageBoxEvent>,
+     mut character_select_state: ResMut<CharacterSelectState>,
+     mut egui_context: EguiContexts,
+     query_camera: Query<Entity, With<Camera3d>>,
+@@ -150,6 +153,7 @@ pub fn ui_character_create_system(
+                 DataBindings {
+                     sound_events: Some(&mut ui_sound_events),
+                     text: &mut [(IID_EDITBOX, &mut ui_state.name)],
++                    text_limit: &mut [(IID_EDITBOX, NAME_LIMIT)],
+                     response: &mut [
+                         (IID_BTN_OK, &mut response_ok),
+                         (IID_BTN_CANCEL, &mut response_cancel),
+@@ -278,7 +282,23 @@ pub fn ui_character_create_system(
+         }
+     }
+ 
+-    if response_ok.map_or(false, |r| r.clicked()) && ui_state.name.len() > 3 {
++    let valid_name = if response_ok.map_or(false, |r| r.clicked()) {
++        validate_character_name(&ui_state.name)
++            .map_err(|error| {
++                message_box_events.send(MessageBoxEvent::Show {
++                    // Keep a stable source; the message box resolves ko.tsv on each language change.
++                    message: error.message(false).into(),
++                    modal: true,
++                    ok: None,
++                    cancel: None,
++                })
++            })
++            .ok()
++    } else {
++        None
++    };
++
++    if let Some(name) = valid_name {
+         world_connection
+             .client_message_tx
+             .send(ClientMessage::CreateCharacter {
+@@ -286,7 +306,7 @@ pub fn ui_character_create_system(
+                 birth_stone: ui_state.birthstone_index as i32,
+                 hair: CREATE_CHARACTER_HAIR_LIST[ui_state.hair_index],
+                 face: CREATE_CHARACTER_FACE_LIST[ui_state.face_index],
+-                name: ui_state.name.clone(),
++                name,
+                 start_point: ui_state.startpos_index as i32,
+                 hair_color: 1,
+                 weapon_type: 0,
+diff --git a/src/ui/ui_chatbox_system.rs b/src/ui/ui_chatbox_system.rs
+index 0ab4db3..889dc66 100644
+--- a/src/ui/ui_chatbox_system.rs
++++ b/src/ui/ui_chatbox_system.rs
+@@ -60,7 +60,9 @@ const CHAT_COLOR_CLAN: egui::Color32 = egui::Color32::from_rgb(255, 228, 122);
+ pub struct UiStateChatbox {
+     textbox_text: String,
+     textbox_layout_job: egui::text::LayoutJob,
+-    cleanup_layout_text_counter: usize,
++    // Retain events, not translated layout sections. Timestamp + body evict together.
++    history: std::collections::VecDeque<(String, ChatboxEvent)>,
++    rendered: Option<(crate::localization::Language, u64)>,
+     selected_channel: i32,
+ }
+ 
+@@ -69,7 +71,8 @@ impl Default for UiStateChatbox {
+         Self {
+             textbox_text: Default::default(),
+             textbox_layout_job: Default::default(),
+-            cleanup_layout_text_counter: 0,
++            history: Default::default(),
++            rendered: None,
+             selected_channel: IID_BTN_ALL,
+         }
+     }
+@@ -79,6 +82,7 @@ pub fn ui_chatbox_system(
+     mut egui_context: EguiContexts,
+     mut ui_state_chatbox: Local<UiStateChatbox>,
+     mut chatbox_events: EventReader<ChatboxEvent>,
++    game_data: Res<crate::resources::GameData>,
+     game_connection: Option<Res<GameConnection>>,
+     mut ui_state_windows: ResMut<UiStateWindows>,
+     ui_resources: Res<UiResources>,
+@@ -92,111 +96,50 @@ pub fn ui_chatbox_system(
+         return;
+     };
+ 
+-    let local_time = chrono::Local::now();
+-    let timestamp = local_time.format("%H:%M:%S");
+-
++    let revision = crate::localization::chat_revision();
++    let mut dirty = ui_state_chatbox.rendered != Some(revision);
+     for event in chatbox_events.iter() {
+-        if ui_state_chatbox.textbox_layout_job.sections.len() == MAX_CHATBOX_ENTRIES {
+-            ui_state_chatbox.textbox_layout_job.sections.remove(0);
+-            ui_state_chatbox.cleanup_layout_text_counter += 1;
+-
+-            if ui_state_chatbox.cleanup_layout_text_counter == MAX_CHATBOX_ENTRIES {
+-                let offset = ui_state_chatbox.textbox_layout_job.sections[0]
+-                    .byte_range
+-                    .start;
+-                ui_state_chatbox.textbox_layout_job.text =
+-                    ui_state_chatbox.textbox_layout_job.text.split_off(offset);
+-
+-                for section in ui_state_chatbox.textbox_layout_job.sections.iter_mut() {
+-                    section.byte_range.start -= offset;
+-                    section.byte_range.end -= offset;
+-                }
+-
+-                ui_state_chatbox.cleanup_layout_text_counter = 0;
+-            }
++        if ui_state_chatbox.history.len() >= MAX_CHATBOX_ENTRIES {
++            ui_state_chatbox.history.pop_front();
+         }
+-
+-        ui_state_chatbox.textbox_layout_job.append(
+-            &format!("[{}] ", timestamp),
+-            0.0,
+-            egui::TextFormat {
++        let timestamp = chrono::Local::now().format("[%H:%M:%S] ").to_string();
++        ui_state_chatbox.history.push_back((timestamp, event.clone()));
++        dirty = true;
++    }
++    if dirty {
++        use crate::localization::{npc_text, player_text, system_text};
++        let mut job = egui::text::LayoutJob::default();
++        for (timestamp, event) in &ui_state_chatbox.history {
++            job.append(timestamp, 0.0, egui::TextFormat {
+                 color: CHAT_COLOR_TIMESTAMP,
+                 ..Default::default()
+-            },
+-        );
+-
+-        match event {
+-            ChatboxEvent::Say(name, text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}> {}\n", name, text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_NORMAL,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::Shout(name, text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}> {}\n", name, text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_SHOUT,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::Whisper(name, text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}> {}\n", name, text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_WHISPER,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::Announce(Some(name), text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}> {}\n", name, text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_ANNOUNCE,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::Announce(None, text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}\n", text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_ANNOUNCE,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::System(text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}\n", text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_SYSTEM,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
+-            ChatboxEvent::Quest(text) => {
+-                ui_state_chatbox.textbox_layout_job.append(
+-                    &format!("{}\n", text),
+-                    0.0,
+-                    egui::TextFormat {
+-                        color: CHAT_COLOR_QUEST,
+-                        ..Default::default()
+-                    },
+-                );
+-            }
++            });
++            // LayoutJob bypasses automatic widget translation: never translate a player name.
++            let (name, body, color) = match event {
++                ChatboxEvent::Say(name, text) =>
++                    (Some(name.as_str()), player_text(text), CHAT_COLOR_NORMAL),
++                ChatboxEvent::Npc(id, fallback, text) => {
++                    let name = game_data.npcs.get_npc(*id)
++                        .map(|npc| &*npc.name).filter(|s| !s.is_empty()).unwrap_or(fallback.as_str());
++                    (Some(name), npc_text(text), CHAT_COLOR_NORMAL)
++                }
++                ChatboxEvent::Shout(name, text) =>
++                    (Some(name.as_str()), player_text(text), CHAT_COLOR_SHOUT),
++                ChatboxEvent::Whisper(name, text) =>
++                    (Some(name.as_str()), player_text(text), CHAT_COLOR_WHISPER),
++                ChatboxEvent::Announce(name, text) =>
++                    (name.as_deref(), system_text(text), CHAT_COLOR_ANNOUNCE),
++                ChatboxEvent::System(text) => (None, system_text(text), CHAT_COLOR_SYSTEM),
++                ChatboxEvent::Quest(text) => (None, system_text(text), CHAT_COLOR_QUEST),
++            };
++            let line = match name {
++                Some(name) => format!("{name}> {body}\n"),
++                None => format!("{body}\n"),
++            };
++            job.append(&line, 0.0, egui::TextFormat { color, ..Default::default() });
+         }
++        ui_state_chatbox.textbox_layout_job = job;
++        ui_state_chatbox.rendered = Some(revision);
+     }
+ 
+     let mut chatbox_style = (*egui_context.ctx_mut().style()).clone();
+diff --git a/src/ui/ui_community_system.rs b/src/ui/ui_community_system.rs
+index 18a9a83..239d34a 100644
+--- a/src/ui/ui_community_system.rs
++++ b/src/ui/ui_community_system.rs
+@@ -530,13 +530,15 @@ pub fn ui_community_system(
+                                     .show(ui, |ui| {
+                                         for message in &messages {
+                                             ui.horizontal_wrapped(|ui| {
+-                                                ui.colored_label(
+-                                                    egui::Color32::BLACK,
+-                                                    format!(
+-                                                        "{}> {}",
+-                                                        message.from_name, message.text
+-                                                    ),
+-                                                );
++                                                let body = crate::localization::player_text(&message.text);
++                                                let line = format!("{}> {}", message.from_name, body);
++                                                ui.label(egui::text::LayoutJob::single_section(
++                                                    line,
++                                                    egui::TextFormat {
++                                                        color: egui::Color32::BLACK,
++                                                        ..Default::default()
++                                                    },
++                                                ));
+                                             });
+                                         }
+                                     });
+diff --git a/src/ui/ui_item_drop_name_system.rs b/src/ui/ui_item_drop_name_system.rs
+index c87fe29..eba2d01 100644
+--- a/src/ui/ui_item_drop_name_system.rs
++++ b/src/ui/ui_item_drop_name_system.rs
+@@ -70,7 +70,10 @@ pub fn ui_item_drop_name_system(
+                     ),
+                 }
+             }
+-            DroppedItem::Money(money) => (format!("{} Zuly", money.0), egui::Color32::YELLOW),
++            DroppedItem::Money(money) => (
++                crate::localization::tr(&format!("{} Zuly", money.0)).into_owned(),
++                egui::Color32::YELLOW,
++            ),
+         };
+ 
+         let galley = ctx.fonts(|fonts| {
+diff --git a/src/ui/ui_message_box_system.rs b/src/ui/ui_message_box_system.rs
+index bbc5c29..3b2e1f4 100644
+--- a/src/ui/ui_message_box_system.rs
++++ b/src/ui/ui_message_box_system.rs
+@@ -1,6 +1,5 @@
+ use bevy::prelude::{Assets, Commands, EventWriter, Events, Local, Res, ResMut};
+ use bevy_egui::{egui, EguiContexts};
+-use bevy_inspector_egui::egui::text::LayoutJob;
+ 
+ use crate::{
+     events::MessageBoxEvent,
+@@ -22,7 +21,7 @@ pub struct ActiveMessageBox {
+     id: egui::Id,
+     has_set_position: bool,
+     dialog_instance: DialogInstance,
+-    message_layout_job: LayoutJob,
++    source_message: String,
+     modal: bool,
+     ok: Option<Box<dyn FnOnce(&mut Commands) + Send + Sync>>,
+     cancel: Option<Box<dyn FnOnce(&mut Commands) + Send + Sync>>,
+@@ -77,14 +76,6 @@ pub fn ui_message_box_system(
+             cancel,
+         } = event;
+ 
+-        let mut job = egui::text::LayoutJob::default();
+-        let current_text_format = egui::text::TextFormat {
+-            color: egui::Color32::WHITE,
+-            ..Default::default()
+-        };
+-        job.wrap.max_width = dialog.width - 16.0;
+-        job.append(&message, 0.0, current_text_format.clone());
+-
+         let id = if let Some((in_use, id)) =
+             ui_state.window_ids.iter_mut().find(|(in_use, _)| !in_use)
+         {
+@@ -100,7 +91,7 @@ pub fn ui_message_box_system(
+             id,
+             dialog_instance: DialogInstance::new("MSGBOX.XML"),
+             has_set_position: false,
+-            message_layout_job: job,
++            source_message: message,
+             modal,
+             ok,
+             cancel,
+@@ -139,7 +130,15 @@ pub fn ui_message_box_system(
+         };
+ 
+         let (message_galley, num_image_middle) = egui_context.ctx_mut().fonts(|fonts| {
+-            let message_galley = fonts.layout_job(active_message_box.message_layout_job.clone());
++            // Keep the original source and existing callbacks while the modal is open.
++            let mut job = egui::text::LayoutJob::default();
++            job.wrap.max_width = dialog.width - 16.0;
++            job.append(
++                &crate::localization::system_text(&active_message_box.source_message),
++                0.0,
++                egui::text::TextFormat { color: egui::Color32::WHITE, ..Default::default() },
++            );
++            let message_galley = fonts.layout_job(job);
+             let message_size = message_galley.size();
+             let num_image_middle = 1 + (message_size.y / image_middle_height) as usize;
+             (message_galley, num_image_middle)
+diff --git a/src/ui/ui_minimap_system.rs b/src/ui/ui_minimap_system.rs
+index 1da910a..081d163 100644
+--- a/src/ui/ui_minimap_system.rs
++++ b/src/ui/ui_minimap_system.rs
+@@ -53,6 +53,7 @@ pub struct UiStateMinimap {
+     pub is_minimised: bool,
+     pub scroll: Vec2,
+     pub zone_name_pixels_per_point: f32,
++    pub zone_name_language: crate::localization::Language,
+     pub zone_name_text_galley: Option<Arc<egui::Galley>>,
+     pub zone_name_text_expanded_galley: Option<Arc<egui::Galley>>,
+ }
+@@ -116,8 +117,10 @@ pub fn ui_minimap_system(
+ 
+     // If zone has changed, reload the minimap image
+     let pixels_per_point = egui_context.ctx_mut().pixels_per_point();
++    let language = crate::localization::current_language();
+     if ui_state.zone_id != Some(current_zone.id)
+         || pixels_per_point != ui_state.zone_name_pixels_per_point
++        || language != ui_state.zone_name_language
+     {
+         let zone_data = game_data.zone_list.get_zone(current_zone.id);
+         if ui_state.zone_id != Some(current_zone.id) {
+@@ -152,6 +155,7 @@ pub fn ui_minimap_system(
+             zone_name.to_string(),
+         ));
+         ui_state.zone_name_pixels_per_point = pixels_per_point;
++        ui_state.zone_name_language = language;
+     }
+ 
+     if ui_state.minimap_image_size.is_none() {
+diff --git a/src/ui/ui_quest_list_system.rs b/src/ui/ui_quest_list_system.rs
+index b7854fd..ddea6b9 100644
+--- a/src/ui/ui_quest_list_system.rs
++++ b/src/ui/ui_quest_list_system.rs
+@@ -156,6 +156,7 @@ pub fn ui_quest_list_system(
+     game_connection: Option<Res<GameConnection>>,
+     conversation_dialog_state: Res<ConversationDialogState>,
+     game_data: Res<GameData>,
++    localization: Option<Res<crate::localization::LocalizationState>>,
+     ui_resources: Res<UiResources>,
+     dialog_assets: Res<Assets<Dialog>>,
+ ) {
+@@ -383,6 +384,16 @@ pub fn ui_quest_list_system(
+             let client_message_tx = game_connection.client_message_tx.clone();
+             let quest_slot = selected_quest.slot;
+             let quest_id = selected_quest.active_quest.quest_id;
++            if let Some(state) = &localization {
++                let prompt = |data: &crate::localization::LocalizedData| {
++                    data.quests.get_quest_data(quest_id).map(|quest| {
++                        format_quest_abandon_confirm(data.client_strings.quest_abandon_confirm, quest.name)
++                    })
++                };
++                if let (Some(en), Some(ko)) = (prompt(&state.data[0]), prompt(&state.data[1])) {
++                    crate::localization::remember_prompt(&en, &ko);
++                }
++            }
+             message_box_events.send(MessageBoxEvent::Show {
+                 message: format_quest_abandon_confirm(
+                     game_data.client_strings.quest_abandon_confirm,
+diff --git a/src/ui/ui_server_select_system.rs b/src/ui/ui_server_select_system.rs
+index 9b41abe..dd7b7c5 100644
+--- a/src/ui/ui_server_select_system.rs
++++ b/src/ui/ui_server_select_system.rs
+@@ -80,7 +80,7 @@ pub fn ui_server_select_system(
+                                     server_list
+                                         .world_servers
+                                         .get(index as usize)
+-                                        .map(|x| x.name[1..].to_string())
++                                        .map(|x| x.name.get(1..).unwrap_or(&x.name).to_string())
+                                 },
+                             ),
+                         ),
+diff --git a/src/ui/ui_settings_system.rs b/src/ui/ui_settings_system.rs
+index 2612e41..7e82706 100644
+--- a/src/ui/ui_settings_system.rs
++++ b/src/ui/ui_settings_system.rs
+@@ -2,12 +2,17 @@ use bevy::prelude::{Local, Query, ResMut};
+ use bevy_egui::{egui, EguiContexts};
+ 
+ use crate::{
+-    audio::SoundGain, components::SoundCategory, resources::SoundSettings, ui::UiStateWindows,
++    audio::SoundGain,
++    components::SoundCategory,
++    localization::draw_language_selector,
++    resources::SoundSettings,
++    ui::UiStateWindows,
+ };
+ 
+ #[derive(Copy, Clone, PartialEq, Debug)]
+ enum SettingsPage {
+     Sound,
++    Language,
+ }
+ 
+ pub struct UiStateSettings {
+@@ -35,8 +40,23 @@ pub fn ui_settings_system(
+         .show(egui_context.ctx_mut(), |ui| {
+             ui.horizontal(|ui| {
+                 ui.selectable_value(&mut ui_state_settings.page, SettingsPage::Sound, "Sound");
++                ui.selectable_value(
++                    &mut ui_state_settings.page,
++                    SettingsPage::Language,
++                    "Language / 언어",
++                );
+             });
+ 
++            if ui_state_settings.page == SettingsPage::Language {
++                ui.horizontal(|ui| {
++                    ui.label("Language:");
++                    draw_language_selector(ui);
++                });
++                ui.label("Shortcut: F11 (works on every screen)");
++                ui.label("Chat history and open dialogs update when you switch languages.");
++                return;
++            }
++
+             egui::Grid::new("sound_settings_gain")
+                 .num_columns(2)
+                 .show(ui, |ui| {
+@@ -74,6 +94,7 @@ pub fn ui_settings_system(
+                     add_category_slider("Player Combat:", SoundCategory::PlayerCombat);
+                     add_category_slider("Other Combat:", SoundCategory::OtherCombat);
+                     add_category_slider("NPC Sounds:", SoundCategory::NpcSounds);
++                    add_category_slider("Interface Sounds:", SoundCategory::Ui);
+ 
+                     if gain_changed {
+                         for (category, mut gain) in query_sounds.iter_mut() {
+diff --git a/src/ui/widgets/button.rs b/src/ui/widgets/button.rs
+index d3c9ece..a8f0710 100644
+--- a/src/ui/widgets/button.rs
++++ b/src/ui/widgets/button.rs
+@@ -124,7 +124,7 @@ impl DrawWidget for Button {
+                 font_id.size = 12.0;
+ 
+                 let mut layout_job = egui::epaint::text::LayoutJob::single_section(
+-                    label.to_string(),
++                    crate::localization::tr(label).into_owned(),
+                     egui::TextFormat::simple(font_id, egui::Color32::BLACK),
+                 );
+                 layout_job.wrap = egui::epaint::text::TextWrapping {
+diff --git a/src/ui/widgets/data_bindings.rs b/src/ui/widgets/data_bindings.rs
+index c9d7954..187b462 100644
+--- a/src/ui/widgets/data_bindings.rs
++++ b/src/ui/widgets/data_bindings.rs
+@@ -5,7 +5,7 @@ use bevy_egui::egui;
+ 
+ use rose_data::SoundId;
+ 
+-use crate::ui::UiSoundEvent;
++use crate::{text_input::TextLimit, ui::UiSoundEvent};
+ 
+ #[derive(Default)]
+ pub struct DataBindings<'a, 'w> {
+@@ -13,6 +13,7 @@ pub struct DataBindings<'a, 'w> {
+     pub checked: &'a mut [(i32, &'a mut bool)],
+     pub enabled: &'a mut [(i32, bool)],
+     pub text: &'a mut [(i32, &'a mut String)],
++    pub text_limit: &'a mut [(i32, TextLimit)],
+     pub gauge: &'a mut [(i32, &'a f32, &'a str)],
+     pub label: &'a mut [(i32, &'a str)],
+     pub listbox: &'a mut [(i32, (&'a mut i32, &'a dyn Fn(i32) -> Option<String>))],
+@@ -95,6 +96,13 @@ impl<'a, 'w> DataBindings<'a, 'w> {
+             .map(|(_, buffer)| &mut **buffer)
+     }
+ 
++    pub fn get_text_limit(&self, id: i32) -> TextLimit {
++        self.text_limit
++            .iter()
++            .find(|(x, _)| *x == id)
++            .map_or(TextLimit::CHAT, |(_, limit)| *limit)
++    }
++
+     pub fn get_enabled(&self, id: i32) -> bool {
+         self.enabled
+             .iter()
+diff --git a/src/ui/widgets/editbox.rs b/src/ui/widgets/editbox.rs
+index f906cba..971f934 100644
+--- a/src/ui/widgets/editbox.rs
++++ b/src/ui/widgets/editbox.rs
+@@ -1,7 +1,10 @@
+ use bevy_egui::egui;
+ use serde::Deserialize;
+ 
+-use crate::resources::UiResources;
++use crate::{
++    resources::UiResources,
++    text_input::{suppress_ime, LimitedText},
++};
+ 
+ use super::{DataBindings, DrawWidget, LoadWidget};
+ 
+@@ -59,13 +62,15 @@ impl DrawWidget for Editbox {
+ 
+         let mut unbound_buffer = format!("<{} unbound>", self.id);
+         let enabled = bindings.get_enabled(self.id);
++        let limit = bindings.get_text_limit(self.id);
+         let buffer = bindings.get_text(self.id).unwrap_or(&mut unbound_buffer);
++        let mut buffer = LimitedText::new(buffer, limit, self.multiline != 0);
+ 
+         let rect = self.widget_rect(ui.min_rect().min);
+         let text_edit = if self.multiline != 0 {
+-            egui::TextEdit::multiline(buffer)
++            egui::TextEdit::multiline(&mut buffer)
+         } else {
+-            egui::TextEdit::singleline(buffer)
++            egui::TextEdit::singleline(&mut buffer)
+         }
+         .frame(false)
+         .margin(egui::vec2(0.0, 0.0))
+@@ -90,6 +95,10 @@ impl DrawWidget for Editbox {
+             })
+             .inner;
+ 
++        if (self.password != 0 || self.number != 0) && response.has_focus() {
++            suppress_ime(&response.ctx, response.id);
++        }
++
+         bindings.set_response(self.id, response);
+     }
+ }
+diff --git a/src/ui/widgets/radio_button.rs b/src/ui/widgets/radio_button.rs
+index 142697f..edc1c38 100644
+--- a/src/ui/widgets/radio_button.rs
++++ b/src/ui/widgets/radio_button.rs
+@@ -124,7 +124,7 @@ impl DrawWidget for RadioButton {
+                 font_id.size = 12.0;
+ 
+                 let mut layout_job = egui::epaint::text::LayoutJob::single_section(
+-                    label.to_string(),
++                    crate::localization::tr(label).into_owned(),
+                     egui::TextFormat::simple(font_id, label_colour),
+                 );
+                 layout_job.wrap = egui::epaint::text::TextWrapping {

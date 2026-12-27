@@ -1,0 +1,19 @@
+# Example only. The app reads the existing local config/client.toml instead.
+[filesystem]
+devices = [
+  { type = "vfs", path = "client-data/data.idx" },
+  { type = "directory", path = "client-data/rose mips" },
+]
+[server]
+ip = "127.0.0.1"
+port = 29000
+[graphics]
+mode = { type = "window", width = 1280.0, height = 720.0 }
+anti_aliasing = "msaa"
+disable_vsync = false
+[auto_login]
+enabled = false
+[sound]
+enabled = true
+[game]
+language = "ko"

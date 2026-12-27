@@ -1,0 +1,48 @@
+diff --git a/crates/egui/src/painter.rs b/crates/egui/src/painter.rs
+index 214bbe1..7657d57 100644
+--- a/crates/egui/src/painter.rs
++++ b/crates/egui/src/painter.rs
+@@ -390,7 +390,9 @@ impl Painter {
+         font_id: FontId,
+         text_color: Color32,
+     ) -> Rect {
+-        let galley = self.layout_no_wrap(text.to_string(), font_id, text_color);
++        let text = text.to_string();
++        let text = crate::widget_text::translate_text(&text).unwrap_or(text);
++        let galley = self.layout_no_wrap(text, font_id, text_color);
+         let rect = anchor.anchor_rect(Rect::from_min_size(pos, galley.size()));
+         self.galley(rect.min, galley);
+         rect
+diff --git a/crates/egui/src/widget_text.rs b/crates/egui/src/widget_text.rs
+index bc71c2b..21257b6 100644
+--- a/crates/egui/src/widget_text.rs
++++ b/crates/egui/src/widget_text.rs
+@@ -266,6 +266,8 @@ impl RichText {
+             raised,
+         } = self;
+ 
++        let text = translate_text(&text).unwrap_or(text);
++
+         let job_has_color = text_color.is_some();
+         let line_color = text_color.unwrap_or_else(|| style.visuals.text_color());
+         let text_color = text_color.unwrap_or(crate::Color32::TEMPORARY_COLOR);
+@@ -723,3 +725,19 @@ impl WidgetTextGalley {
+         painter.galley_with_color(text_pos, self.galley, text_color);
+     }
+ }
++
++// ----------------------------------------------------------------------------
++// rose-online: runtime localisation hook. Only what is displayed changes, widget ids are still
++// derived from the source text so switching language keeps window positions and state.
++
++static TEXT_TRANSLATOR: std::sync::OnceLock<fn(&str) -> Option<String>> =
++    std::sync::OnceLock::new();
++
++/// Set the function used to translate text of labels, buttons, titles and painted text.
++pub fn set_text_translator(translator: fn(&str) -> Option<String>) {
++    let _ = TEXT_TRANSLATOR.set(translator);
++}
++
++pub(crate) fn translate_text(text: &str) -> Option<String> {
++    TEXT_TRANSLATOR.get().and_then(|translator| translator(text))
++}

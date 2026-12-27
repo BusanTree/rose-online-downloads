@@ -1,0 +1,188 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e9bf798..fc86eb3 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,11 @@
+ name = "rose-offline-client"
+ version = "0.2.0"
+ edition = "2021"
++autobins = false
++
++[[bin]]
++name = "rose-offline-client"
++path = "src/mac_app.rs"
+ 
+ [dependencies]
+ anyhow = "1.0.4"
+diff --git a/src/lib.rs b/src/lib.rs
+index 570538f..c228f96 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -529,7 +529,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+                 .set(bevy::render::RenderPlugin {
+                     wgpu_settings: WgpuSettings {
+                         features: WgpuFeatures::TEXTURE_COMPRESSION_BC,
+-                        // backends: Some(Backends::DX12),
++                        backends: Some(bevy::render::settings::Backends::METAL),
+                         ..Default::default()
+                     },
+                 })
+@@ -544,9 +544,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+                 })
+                 .set(bevy::window::WindowPlugin {
+                     primary_window: Some(Window {
+-                        title: "rose-offline-client".to_string(),
++                        title: "Rose Online".to_string(),
+                         present_mode: if config.graphics.disable_vsync {
+-                            bevy::window::PresentMode::Immediate
++                            bevy::window::PresentMode::AutoNoVsync
+                         } else {
+                             bevy::window::PresentMode::Fifo
+                         },
+diff --git a/src/localization/mod.rs b/src/localization/mod.rs
+index 9b6db0b..063045c 100644
+--- a/src/localization/mod.rs
++++ b/src/localization/mod.rs
+@@ -538,7 +538,8 @@ const LOCALIZED_TEXTURES: &[&str] = &[
+ ];
+ 
+ pub fn language_hotkey_system(keyboard_input: Res<Input<KeyCode>>) {
+-    if keyboard_input.just_pressed(KeyCode::F11) {
++    if keyboard_input.just_pressed(KeyCode::F11)
++        || (keyboard_input.pressed(KeyCode::ControlLeft) && keyboard_input.just_pressed(KeyCode::L)) {
+         set_language(current_language().toggled());
+     }
+ }
+diff --git a/src/localization/platform_font.rs b/src/localization/platform_font.rs
+new file mode 100644
+index 0000000..7708e14
+--- /dev/null
++++ b/src/localization/platform_font.rs
+@@ -0,0 +1,10 @@
++use std::path::PathBuf;
++
++pub(super) fn paths() -> Vec<PathBuf> {
++    vec![
++        "/System/Library/Fonts/AppleSDGothicNeo.ttc".into(),
++        "/System/Library/Fonts/Supplemental/AppleGothic.ttf".into(),
++        "/Library/Fonts/AppleGothic.ttf".into(),
++        "client-data/LANG/NanumGothic-Regular.ttf".into(),
++    ]
++}
+diff --git a/src/mac_app.rs b/src/mac_app.rs
+new file mode 100644
+index 0000000..e813ec1
+--- /dev/null
++++ b/src/mac_app.rs
+@@ -0,0 +1,111 @@
++//! Native macOS entry point. Load only the user's local files, never account presets.
++use anyhow::{anyhow, ensure, Context, Result};
++use rose_file_readers::resolve_case;
++use rose_offline_client::{localization, run_game, Config, FilesystemDeviceConfig, SystemsConfig};
++use std::{env, fs, path::{Path, PathBuf}, process::Command};
++
++fn locate(root: &Path, name: &str) -> Result<PathBuf> {
++    resolve_case(root, Path::new(name)).ok_or_else(|| anyhow!("파일 또는 폴더를 찾을 수 없습니다: {}", name))
++}
++
++fn find_root(path: &Path) -> Option<PathBuf> {
++    let path = path.canonicalize().ok()?;
++    let root = [Some(path.as_path()), path.parent()].into_iter().flatten().find(|p| {
++        locate(p, "client-data/data.idx").is_ok() && locate(p, "config/client.toml").is_ok()
++    }).map(Path::to_path_buf);
++    root
++}
++
++fn select_root() -> Result<Option<PathBuf>> {
++    if let Some(path) = env::var_os("ROSE_HOME") {
++        return find_root(Path::new(&path)).map(Some).context("ROSE_HOME: 올바른 RoseOnline 폴더가 아닙니다.");
++    }
++    let exe = env::current_exe()?;
++    if let Some(root) = exe.ancestors().nth(4).and_then(find_root) { return Ok(Some(root)); }
++    let result = Command::new("/usr/bin/osascript").args(["-e",
++        r#"POSIX path of (choose folder with prompt "client-data와 config가 들어 있는 기존 RoseOnline 폴더를 선택하세요.")"#
++    ]).output()?;
++    if !result.status.success() { return Ok(None); }
++    let folder = String::from_utf8(result.stdout)?;
++    find_root(Path::new(folder.trim_end_matches('\n'))).map(Some)
++        .context("RoseOnline 폴더 안에 client-data/data.idx와 config/client.toml이 필요합니다.")
++}
++
++fn read_config(root: &Path) -> Result<Config> {
++    let file = locate(root, "config/client.toml")?;
++    let source = fs::read_to_string(&file).context("client.toml 읽기 실패")?;
++    let mut config: Config = toml::from_str(source.trim_start_matches('\u{feff}'))
++        .map_err(|_| anyhow!("config/client.toml 형식을 확인하세요."))?;
++    config.config_path = Some(file);
++    config.account = Default::default();
++    config.auto_login = Default::default();
++    config.filesystem.devices = vec![FilesystemDeviceConfig::Vfs(
++        locate(root, "client-data/data.idx")?.to_string_lossy().into_owned()
++    )];
++    if let Ok(mips) = locate(root, "client-data/rose mips") {
++        config.filesystem.devices.push(FilesystemDeviceConfig::Directory(mips.to_string_lossy().into_owned()));
++    }
++    Ok(config)
++}
++
++fn smoke() -> Result<()> {
++    let temp = env::temp_dir().join(format!("Rose 클라이언트 {}", std::process::id()));
++    fs::create_dir(&temp)?;
++    let result = (|| -> Result<()> {
++        fs::create_dir_all(temp.join("Client-Data/Rose Mips"))?;
++        fs::create_dir(temp.join("Config"))?;
++        fs::write(temp.join("Client-Data/DATA.IDX"), [])?;
++        fs::write(temp.join("Config/CLIENT.toml"), "[server]\nip = '127.0.0.1'\nport = 29000\n[game]\nlanguage = 'ko'\n[sound]\nenabled = true\n")?;
++        let root = find_root(&temp.join("Client-Data")).context("folder lookup")?;
++        let config = read_config(&root)?;
++        ensure!(config.server.ip == "127.0.0.1" && config.server.port == 29000);
++        ensure!(config.filesystem.devices.len() == 2 && !config.auto_login.enabled && config.sound.enabled);
++        ensure!(resolve_case(&root, Path::new("../wrong")).is_none());
++        localization::set_language(localization::Language::from_code(&config.game.language));
++        ensure!(localization::translate("Settings").as_deref() == Some("설정"));
++        ensure!(localization::korean_font().is_some(), "Missing system Hangul font");
++        Ok(())
++    })();
++    fs::remove_dir_all(temp)?;
++    result?;
++    println!("RoseOnline {} {}-apple-darwin: config / paths / Hangul OK (no game data, network or GPU)", env!("CARGO_PKG_VERSION"), env::consts::ARCH);
++    Ok(())
++}
++
++fn metal_probe() -> Result<()> {
++    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..Default::default() });
++    let mut supported = false;
++    for adapter in instance.enumerate_adapters(wgpu::Backends::METAL) {
++        let bc = adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
++        println!("Metal: {} BC textures: {}", adapter.get_info().name, bc);
++        supported |= bc;
++    }
++    ensure!(supported, "Metal + BC adapter not available");
++    Ok(())
++}
++
++fn launch() -> Result<()> {
++    let Some(root) = select_root()? else { return Ok(()) };
++    env::set_current_dir(&root)?;
++    let config = read_config(&root)?;
++    metal_probe().context("Metal과 BC 압축 텍스처를 지원하는 그래픽 장치가 필요합니다.")?;
++    run_game(&config, SystemsConfig::default());
++    Ok(())
++}
++
++fn main() -> Result<()> {
++    match env::args().nth(1).as_deref() {
++        Some("--mac-smoke-test") => smoke(),
++        Some("--mac-metal-probe") => metal_probe(),
++        Some("--version") => { println!("RoseOnline {} {}-apple-darwin", env!("CARGO_PKG_VERSION"), env::consts::ARCH); Ok(()) },
++        _ => {
++            if let Err(error) = launch() {
++                let _ = Command::new("/usr/bin/osascript").args(["-e", "on run argv", "-e",
++                    "display alert \"Rose Online\" message (item 1 of argv) as critical", "-e", "end run", "--"])
++                    .arg(error.to_string()).status();
++                return Err(error);
++            }
++            Ok(())
++        }
++    }
++}
