@@ -1,0 +1,249 @@
+diff --git a/examples/mac_materials.rs b/examples/mac_materials.rs
+new file mode 100644
+index 0000000..3582e7d
+--- /dev/null
++++ b/examples/mac_materials.rs
+@@ -0,0 +1,243 @@
++//! CI only: no game data, no network, no audio, no user configuration.
++//! Apply only to a disposable patched source checkout. Never package this example.
++use std::{collections::BTreeSet, io::Write, process, sync::atomic::{AtomicBool, Ordering}, time::Duration};
++use bevy::{
++    asset::HandleId,
++    prelude::*,
++    render::{
++        mesh::{skinning::{SkinnedMesh, SkinnedMeshInverseBindposes}, VertexAttributeValues},
++        primitives::Aabb,
++        render_resource::{BlendFactor, BlendOperation, CachedPipelineState, Extent3d, FilterMode,
++            PipelineCache, PipelineDescriptor, PrimitiveTopology, RenderPipelineDescriptor,
++            SamplerDescriptor, ShaderDefVal, TextureDimension, TextureFormat},
++        renderer::RenderDevice,
++        settings::{Backends, WgpuFeatures, WgpuSettings},
++        texture::ImagePlugin, Render, RenderApp, RenderPlugin, RenderSet,
++    },
++};
++use rose_offline_client::{
++    render::*, resources::{RenderConfiguration, ZoneTime}, AntiAliasConfig,
++};
++
++static DEVICE_ERROR: AtomicBool = AtomicBool::new(false);
++const EXPECTED: [&str; 11] = ["terrain", "water", "sky", "object", "object-skinned",
++    "effect", "effect-animated", "particle", "trail", "damage-digit", "world-ui"];
++
++fn image(height: u32) -> Image {
++    Image::new_fill(
++        Extent3d { width: 1, height, depth_or_array_layers: 1 }, TextureDimension::D2,
++        &[240, 246, 252, 255], TextureFormat::Rgba8UnormSrgb,
++    )
++}
++
++fn triangle() -> Mesh {
++    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList);
++    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-0.35f32,-0.3,0.0],[0.35,-0.3,0.0],[0.0,0.35,0.0]]);
++    mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0f32,0.0,1.0];3]);
++    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32,1.0],[1.0,1.0],[0.5,0.0]]);
++    mesh.insert_attribute(MESH_ATTRIBUTE_UV_1, vec![[0.0f32,1.0],[1.0,1.0],[0.5,0.0]]);
++    mesh
++}
++
++fn bundle<M: Material>(mesh: Handle<Mesh>, material: Handle<M>, x: f32, y: f32) -> MaterialMeshBundle<M> {
++    MaterialMeshBundle { mesh, material, transform: Transform::from_xyz(x, y, 0.0), ..default() }
++}
++
++fn setup(
++    mut commands: Commands,
++    mut images: ResMut<Assets<Image>>,
++    mut meshes: ResMut<Assets<Mesh>>,
++    mut poses: ResMut<Assets<SkinnedMeshInverseBindposes>>,
++    mut terrain: ResMut<Assets<TerrainMaterial>>,
++    mut water: ResMut<Assets<WaterMaterial>>,
++    mut skies: ResMut<Assets<SkyMaterial>>,
++    mut objects: ResMut<Assets<ObjectMaterial>>,
++    mut effects: ResMut<Assets<EffectMeshMaterial>>,
++    mut particles: ResMut<Assets<ParticleMaterial>>,
++    mut digits: ResMut<Assets<DamageDigitMaterial>>,
++) {
++    commands.spawn(Camera3dBundle {
++        transform: Transform::from_xyz(0.0, 0.0, 5.0).looking_at(Vec3::ZERO, Vec3::Y), ..default()
++    });
++    let tex = images.add(image(1));
++    let mut tile = triangle();
++    assert_eq!(TERRAIN_MATERIAL_MAX_TEXTURES, 100);
++    // Index both ends of the array, not just a fallback texture at slot 0.
++    tile.insert_attribute(TERRAIN_MESH_ATTRIBUTE_TILE_INFO, vec![1u32 | (99u32 << 8); 3]);
++    commands.spawn(bundle(meshes.add(tile), terrain.add(TerrainMaterial {
++        textures: (0..TERRAIN_MATERIAL_MAX_TEXTURES).map(|_| images.add(image(1))).collect(),
++    }), -1.5, 0.8));
++    commands.spawn(bundle(meshes.add(triangle()), water.add(WaterMaterial {
++        textures: (0..25).map(|_| images.add(image(1))).collect(),
++    }), -0.5, 0.8));
++    commands.spawn(bundle(meshes.add(triangle()), skies.add(SkyMaterial {
++        texture_day: Some(tex.clone()), texture_night: Some(tex.clone()),
++    }), 0.5, 0.8));
++    commands.spawn(bundle(meshes.add(triangle()), objects.add(ObjectMaterial {
++        base_texture: Some(tex.clone()), lightmap_texture: Some(tex.clone()), ..default()
++    }), 1.5, 0.8));
++
++    let mut skin = triangle();
++    skin.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0,0,0,0];3]));
++    skin.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0f32,0.0,0.0,0.0];3]);
++    let joint = commands.spawn(SpatialBundle::from_transform(Transform::from_xyz(-1.5,-0.05,0.0))).id();
++    commands.spawn((bundle(meshes.add(skin), objects.add(ObjectMaterial {
++        base_texture: Some(tex.clone()), skinned: true, ..default()
++    }), 0.0, 0.0), SkinnedMesh {
++        inverse_bindposes: poses.add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY])),
++        joints: vec![joint],
++    }));
++
++    for animated in [false, true] {
++        // The animation shader fetches a texel per vertex: a 1 x 3 lookup image is required.
++        let material = effects.add(EffectMeshMaterial {
++            base_texture: Some(tex.clone()), animation_texture: animated.then(|| images.add(image(3))),
++            alpha_enabled: true, alpha_test: false, two_sided: true,
++            z_test_enabled: true, z_write_enabled: false, blend_op: BlendOperation::Add,
++            src_blend_factor: BlendFactor::SrcAlpha, dst_blend_factor: BlendFactor::OneMinusSrcAlpha,
++        });
++        let mut entity = commands.spawn(bundle(meshes.add(triangle()), material, if animated { 0.5 } else { -0.5 }, -0.05));
++        if animated {
++            entity.insert(EffectMeshAnimationRenderState {
++                flags: EffectMeshAnimationFlags::ANIMATE_ALPHA.bits(), alpha: 0.8, ..default()
++            });
++        }
++    }
++
++    let full_uv = Vec4::new(0.0,0.0,1.0,1.0);
++    let mut particle = ParticleRenderData::new(1, 1, 5, 6, ParticleRenderBillboardType::Full);
++    particle.add(Vec3::new(1.5,-0.05,0.0), 0.0, Vec2::splat(0.35), Vec4::ONE, full_uv);
++    commands.spawn((SpatialBundle::default(), particle.compute_aabb().unwrap(), particle,
++        particles.add(ParticleMaterial { texture: tex.clone() })));
++    let mut digit = DamageDigitRenderData::new(1);
++    digit.add(Vec3::new(0.8,-0.8,0.0), 0.0, Vec2::splat(0.25), full_uv);
++    commands.spawn((SpatialBundle::default(), digit, digits.add(DamageDigitMaterial { texture: tex.clone() })));
++    commands.spawn((SpatialBundle::default(), Aabb::from_min_max(-Vec3::ONE, Vec3::ONE), TrailEffect {
++        colour: Color::WHITE, duration: 0.4, start_offset: Vec3::ZERO, end_offset: Vec3::Y*0.3,
++        trail_texture: tex.clone(), distance_per_point: 0.025,
++    }));
++    commands.spawn((SpatialBundle::from_transform(Transform::from_xyz(0.0,-0.85,0.0)), WorldUiRect {
++        image: tex, screen_offset: Vec2::ZERO, screen_size: Vec2::splat(24.0),
++        uv_min: Vec2::ZERO, uv_max: Vec2::ONE, color: Color::WHITE, order: 0,
++    }));
++}
++
++fn animate(mut frame: Local<u32>, mut trails: Query<&mut Transform, With<TrailEffect>>) {
++    *frame += 1;
++    let phase = *frame as f32 * 0.17;
++    for mut tr in &mut trails {
++        tr.translation = Vec3::new(-1.0 + 0.42*phase.sin(), -1.0 + 0.12*phase.cos(), 0.0);
++    }
++}
++
++// Match the pinned renderer's internal shader handles, not Bevy's repeated 'mesh_pipeline' labels.
++fn family(desc: &RenderPipelineDescriptor) -> Option<&'static str> {
++    let HandleId::Id(_, id) = desc.vertex.shader.id() else { return None; };
++    let has = |name: &str| desc.vertex.shader_defs.iter().any(|d| matches!(d, ShaderDefVal::Bool(key, true) if key == name));
++    Some(match id {
++        0x3d7939250aff89cb => "terrain",
++        0x333959e64b35d5d9 if !desc.push_constant_ranges.is_empty() => "water",
++        0xadc5cbbc7a53fe if !desc.push_constant_ranges.is_empty() => "sky",
++        0xb7ebbc00ea16d3c7 => if has("SKINNED") { "object-skinned" } else { "object" },
++        0x90d5233c3001d33e => if has("HAS_ANIMATION_TEXTURE") { "effect-animated" } else { "effect" },
++        3032357527543835453 => "particle",
++        3042057527543835453 => "trail",
++        39699708885 => "damage-digit",
++        0xd5cdda11c713e3a7 => "world-ui",
++        _ => return None,
++    })
++}
++
++fn finish(code: i32) -> ! {
++    let _ = std::io::stdout().flush();
++    let _ = std::io::stderr().flush();
++    process::exit(code)
++}
++
++fn verify(cache: Res<PipelineCache>, device: Res<RenderDevice>, mut frames: Local<u32>) {
++    *frames += 1;
++    if *frames < 120 && !DEVICE_ERROR.load(Ordering::SeqCst) { return; }
++    device.poll(wgpu::Maintain::Wait);
++    let mut ok = BTreeSet::new();
++    let mut errors = 0;
++    for (i, pipeline) in cache.pipelines().enumerate() {
++        let (label, variant) = match &pipeline.descriptor {
++            PipelineDescriptor::RenderPipelineDescriptor(r) => (r.label.as_deref().unwrap_or("unlabeled render"), family(r)),
++            PipelineDescriptor::ComputePipelineDescriptor(c) => (c.label.as_deref().unwrap_or("unlabeled compute"), None),
++        };
++        let name = variant.unwrap_or("engine");
++        match &pipeline.state {
++            CachedPipelineState::Ok(_) => {
++                println!("OK {i}: {name} [{label}]");
++                if let Some(tag) = variant { ok.insert(tag); }
++            }
++            CachedPipelineState::Err(e) => { eprintln!("FAILED {i}: {name} [{label}]: {e:?}"); errors += 1; }
++            CachedPipelineState::Queued => { eprintln!("STILL QUEUED {i}: {name} [{label}]"); errors += 1; }
++        }
++    }
++    for name in EXPECTED {
++        if !ok.contains(name) { eprintln!("MISSING: {name}"); errors += 1; }
++    }
++    if DEVICE_ERROR.load(Ordering::SeqCst) || errors > 0 { finish(1); }
++    println!("ROSE_METAL_PIPELINES_OK frames={} variants={}/{}", *frames, ok.len(), EXPECTED.len());
++    finish(0)
++}
++
++// RenderPlugin creates the device during Plugin::finish, not during build.
++// Register this plugin before RoseRenderPlugin so even layout errors are observed.
++struct WatchDevice;
++impl Plugin for WatchDevice {
++    fn build(&self, _app: &mut App) {}
++    fn finish(&self, app: &mut App) {
++        let info = app.world.resource::<bevy::render::renderer::RenderAdapterInfo>();
++        println!("GPU {} / {:?}", info.name, info.backend);
++        assert_eq!(info.backend, wgpu::Backend::Metal);
++        let device = app.world.resource::<RenderDevice>().wgpu_device();
++        println!("Metal device features: {:?}, limits: {:?}", device.features(), device.limits());
++        device.on_uncaptured_error(Box::new(|error| {
++            eprintln!("WGPU ERROR: {error:?}");
++            DEVICE_ERROR.store(true, Ordering::SeqCst);
++        }));
++    }
++}
++
++fn main() {
++    std::thread::spawn(|| {
++        std::thread::sleep(Duration::from_secs(90));
++        eprintln!("FAILED: no render verdict after 90 seconds");
++        finish(1);
++    });
++    // Bevy/wgpu can panic on initialization errors before a device hook exists.
++    let report = std::panic::take_hook();
++    std::panic::set_hook(Box::new(move |error| { report(error); finish(1); }));
++    let mut app = App::new();
++    app.insert_resource(Msaa::Sample4)
++        .insert_resource(RenderConfiguration {
++            passthrough_terrain_textures: false, trail_effect_duration_multiplier: 1.0,
++            anti_aliasing: AntiAliasConfig::Msaa,
++        })
++        .init_resource::<ZoneTime>()
++        .add_plugins(DefaultPlugins
++            .set(RenderPlugin { wgpu_settings: WgpuSettings {
++                features: WgpuFeatures::TEXTURE_COMPRESSION_BC,
++                backends: Some(Backends::METAL), ..default()
++            }})
++            .set(ImagePlugin { default_sampler: SamplerDescriptor {
++                mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear,
++                mipmap_filter: FilterMode::Linear, anisotropy_clamp: 16, ..default()
++            }})
++            .set(WindowPlugin { primary_window: Some(Window {
++                title: "Metal material validation".into(), resolution: (640.0f32, 480.0f32).into(),
++                present_mode: bevy::window::PresentMode::Fifo, ..default()
++            }), ..default() })
++            .set(bevy::pbr::PbrPlugin { prepass_enabled: false }))
++        .add_plugins(WatchDevice)
++        .add_plugins(RoseRenderPlugin)
++        .add_systems(Startup, setup)
++        .add_systems(Update, animate);
++    let render = app.sub_app_mut(RenderApp);
++    render.add_systems(Render, verify.in_set(RenderSet::Cleanup));
++    app.run();
++    eprintln!("FAILED: window closed before final verdict");
++    finish(1)
++}
