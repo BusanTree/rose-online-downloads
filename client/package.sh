@@ -12,7 +12,7 @@ BIN="$APP/Contents/MacOS/RoseOnline"
 ZIP="dist/RoseOnline-macOS-$arch.zip"
 plutil -lint "$APP/Contents/Info.plist"
 file "$BIN" | grep -F 'Mach-O 64-bit executable'
-lipo -verify_arch "$arch" "$BIN"
+lipo "$BIN" -verify_arch "$arch"
 otool -L "$BIN"
 if otool -L "$BIN" | tail -n +2 | awk '{print $1}' | grep -Ev '^(/System/Library/|/usr/lib/)' ; then
   echo 'Unexpected non-system runtime dependency' >&2; exit 1
