@@ -1,0 +1,224 @@
+diff --git a/rose-data-irose/src/string_database.rs b/rose-data-irose/src/string_database.rs
+index f01821f..ecef605 100644
+--- a/rose-data-irose/src/string_database.rs
++++ b/rose-data-irose/src/string_database.rs
+@@ -10,12 +10,21 @@ use crate::{
+     encode_skill_target_filter, encode_skill_type,
+ };
+ 
++/// English, used when the requested language has no text
++const FALLBACK_LANGUAGE: usize = 1;
++
+ pub fn get_string_database(
+     vfs: &VirtualFilesystem,
+     language: usize,
+ ) -> Result<Arc<StringDatabase>, anyhow::Error> {
+     let stl_read_options = StlReadOptions {
+-        language_filter: Some(vec![language]),
++        language_filter: Some(vec![language, FALLBACK_LANGUAGE]),
++    };
++
++    let load_stl = |path: &str| -> Result<StlFile, anyhow::Error> {
++        let mut stl = vfs.read_file_with::<StlFile, _>(path, &stl_read_options)?;
++        stl.fill_missing_from(language, FALLBACK_LANGUAGE);
++        Ok(stl)
+     };
+ 
+     Ok(Arc::new(StringDatabase {
+@@ -25,50 +34,38 @@ pub fn get_string_database(
+         encode_item_class,
+         encode_skill_target_filter,
+         encode_skill_type,
+-        ability: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/STR_ABILITY.STL", &stl_read_options)?,
+-        clan: vfs.read_file_with::<StlFile, _>("3DDATA/STB/STR_CLAN.STL", &stl_read_options)?,
+-        client_strings: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_STRING.STL", &stl_read_options)?,
++        ability: load_stl("3DDATA/STB/STR_ABILITY.STL")?,
++        clan: load_stl("3DDATA/STB/STR_CLAN.STL")?,
++        client_strings: load_stl("3DDATA/STB/LIST_STRING.STL")?,
+         item: enum_map! {
+-            ItemType::Face => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_FACEITEM_S.STL", &stl_read_options)?,
+-            ItemType::Head => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_CAP_S.STL", &stl_read_options)?,
+-            ItemType::Body => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_BODY_S.STL", &stl_read_options)?,
+-            ItemType::Hands => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_ARMS_S.STL", &stl_read_options)?,
+-            ItemType::Feet => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_FOOT_S.STL", &stl_read_options)?,
+-            ItemType::Back => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_BACK_S.STL", &stl_read_options)?,
+-            ItemType::Jewellery => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_JEWEL_S.STL", &stl_read_options)?,
+-            ItemType::Weapon => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_WEAPON_S.STL", &stl_read_options)?,
+-            ItemType::SubWeapon => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_SUBWPN_S.STL", &stl_read_options)?,
+-            ItemType::Consumable => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_USEITEM_S.STL", &stl_read_options)?,
+-            ItemType::Gem => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_JEMITEM_S.STL", &stl_read_options)?,
+-            ItemType::Material => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_NATURAL_S.STL", &stl_read_options)?,
+-            ItemType::Quest => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_QUESTITEM_S.STL", &stl_read_options)?,
+-            ItemType::Vehicle => vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_PAT_S.STL", &stl_read_options)?,
++            ItemType::Face => load_stl("3DDATA/STB/LIST_FACEITEM_S.STL")?,
++            ItemType::Head => load_stl("3DDATA/STB/LIST_CAP_S.STL")?,
++            ItemType::Body => load_stl("3DDATA/STB/LIST_BODY_S.STL")?,
++            ItemType::Hands => load_stl("3DDATA/STB/LIST_ARMS_S.STL")?,
++            ItemType::Feet => load_stl("3DDATA/STB/LIST_FOOT_S.STL")?,
++            ItemType::Back => load_stl("3DDATA/STB/LIST_BACK_S.STL")?,
++            ItemType::Jewellery => load_stl("3DDATA/STB/LIST_JEWEL_S.STL")?,
++            ItemType::Weapon => load_stl("3DDATA/STB/LIST_WEAPON_S.STL")?,
++            ItemType::SubWeapon => load_stl("3DDATA/STB/LIST_SUBWPN_S.STL")?,
++            ItemType::Consumable => load_stl("3DDATA/STB/LIST_USEITEM_S.STL")?,
++            ItemType::Gem => load_stl("3DDATA/STB/LIST_JEMITEM_S.STL")?,
++            ItemType::Material => load_stl("3DDATA/STB/LIST_NATURAL_S.STL")?,
++            ItemType::Quest => load_stl("3DDATA/STB/LIST_QUESTITEM_S.STL")?,
++            ItemType::Vehicle => load_stl("3DDATA/STB/LIST_PAT_S.STL")?,
+         },
+-        item_prefix: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/STR_ITEMPREFIX.STL", &stl_read_options)?,
+-        item_class: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/STR_ITEMTYPE.STL", &stl_read_options)?,
+-        job: vfs.read_file_with::<StlFile, _>("3DDATA/STB/STR_JOB.STL", &stl_read_options)?,
+-        job_class: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_CLASS_S.STL", &stl_read_options)?,
+-        npc: vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_NPC_S.STL", &stl_read_options)?,
+-        npc_store_tabs: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_SELL_S.STL", &stl_read_options)?,
+-        planet: vfs.read_file_with::<StlFile, _>("3DDATA/STB/STR_PLANET.STL", &stl_read_options)?,
+-        quest: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_QUEST_S.STL", &stl_read_options)?,
+-        skill: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_SKILL_S.STL", &stl_read_options)?,
+-        skill_target: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/STR_SKILLTARGET.STL", &stl_read_options)?,
+-        skill_type: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/STR_SKILLTYPE.STL", &stl_read_options)?,
+-        status_effect: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_STATUS_S.STL", &stl_read_options)?,
+-        union: vfs
+-            .read_file_with::<StlFile, _>("3DDATA/STB/LIST_UNION_S.STL", &stl_read_options)?,
+-        zone: vfs.read_file_with::<StlFile, _>("3DDATA/STB/LIST_ZONE_S.STL", &stl_read_options)?,
++        item_prefix: load_stl("3DDATA/STB/STR_ITEMPREFIX.STL")?,
++        item_class: load_stl("3DDATA/STB/STR_ITEMTYPE.STL")?,
++        job: load_stl("3DDATA/STB/STR_JOB.STL")?,
++        job_class: load_stl("3DDATA/STB/LIST_CLASS_S.STL")?,
++        npc: load_stl("3DDATA/STB/LIST_NPC_S.STL")?,
++        npc_store_tabs: load_stl("3DDATA/STB/LIST_SELL_S.STL")?,
++        planet: load_stl("3DDATA/STB/STR_PLANET.STL")?,
++        quest: load_stl("3DDATA/STB/LIST_QUEST_S.STL")?,
++        skill: load_stl("3DDATA/STB/LIST_SKILL_S.STL")?,
++        skill_target: load_stl("3DDATA/STB/STR_SKILLTARGET.STL")?,
++        skill_type: load_stl("3DDATA/STB/STR_SKILLTYPE.STL")?,
++        status_effect: load_stl("3DDATA/STB/LIST_STATUS_S.STL")?,
++        union: load_stl("3DDATA/STB/LIST_UNION_S.STL")?,
++        zone: load_stl("3DDATA/STB/LIST_ZONE_S.STL")?,
+     }))
+ }
+diff --git a/rose-file-readers/src/lib.rs b/rose-file-readers/src/lib.rs
+index 3ac1fa4..2e0567b 100644
+--- a/rose-file-readers/src/lib.rs
++++ b/rose-file-readers/src/lib.rs
+@@ -1,6 +1,7 @@
+ mod aruavfs;
+ mod reader;
+ mod virtual_filesystem;
++pub use virtual_filesystem::resolve_case;
+ mod writer;
+ 
+ pub use reader::RoseFileReader;
+diff --git a/rose-file-readers/src/stl.rs b/rose-file-readers/src/stl.rs
+index d2ddeb4..eaf18f0 100644
+--- a/rose-file-readers/src/stl.rs
++++ b/rose-file-readers/src/stl.rs
+@@ -6,6 +6,7 @@ use std::{
+ 
+ use crate::{reader::RoseFileReader, RoseFile};
+ 
++#[derive(Default)]
+ struct StlLanguage {
+     text: Vec<(u32, u32)>,
+     comment: Vec<(u32, u32)>,
+@@ -163,6 +164,34 @@ impl RoseFile for StlFile {
+ }
+ 
+ impl StlFile {
++    /// Use strings of another loaded language where this language has no text
++    pub fn fill_missing_from(&mut self, language: usize, fallback: usize) {
++        if language == fallback || language.max(fallback) >= self.languages.len() {
++            return;
++        }
++
++        let is_blank = |data: &[u8], (offset, size): (u32, u32)| {
++            data[offset as usize..(offset + size) as usize]
++                .iter()
++                .all(|byte| byte.is_ascii_whitespace())
++        };
++        let source = std::mem::take(&mut self.languages[fallback]);
++        let target = &mut self.languages[language];
++        for (target, source) in [
++            (&mut target.text, &source.text),
++            (&mut target.comment, &source.comment),
++            (&mut target.quest1, &source.quest1),
++            (&mut target.quest2, &source.quest2),
++        ] {
++            for (target, source) in target.iter_mut().zip(source.iter()) {
++                if is_blank(&self.data, *target) {
++                    *target = *source;
++                }
++            }
++        }
++        self.languages[fallback] = source;
++    }
++
+     pub fn keys(&self) -> Keys<'_, String, u32> {
+         self.string_keys.keys()
+     }
+diff --git a/rose-file-readers/src/vfs.rs b/rose-file-readers/src/vfs.rs
+index 983823b..aadf2f7 100644
+--- a/rose-file-readers/src/vfs.rs
++++ b/rose-file-readers/src/vfs.rs
+@@ -77,7 +77,9 @@ impl VfsIndex {
+                 continue;
+             }
+ 
+-            let file = File::open(index_root_path.join(&filename))?;
++            let storage_path = crate::virtual_filesystem::resolve_case(&index_root_path, Path::new(&filename))
++                .ok_or_else(|| anyhow!("Missing VFS archive: {}", filename))?;
++            let file = File::open(storage_path)?;
+             let mmap = unsafe { MmapOptions::new().map(&file)? };
+ 
+             let mut storage = Storage {
+diff --git a/rose-file-readers/src/virtual_filesystem.rs b/rose-file-readers/src/virtual_filesystem.rs
+index 0981e2a..80be1e6 100644
+--- a/rose-file-readers/src/virtual_filesystem.rs
++++ b/rose-file-readers/src/virtual_filesystem.rs
+@@ -146,15 +146,34 @@ impl HostFilesystemDevice {
+     }
+ }
+ 
++/// Use exact matches first, then recover the on-disk spelling on case-sensitive APFS.
++pub fn resolve_case(root: &Path, relative: &Path) -> Option<PathBuf> {
++    if relative.components().any(|part| !matches!(part, std::path::Component::Normal(_))) { return None; }
++    let candidate = root.join(relative);
++    if candidate.exists() { return Some(candidate); }
++    let mut dir = root.to_path_buf();
++    for part in relative.iter() {
++        let exact = dir.join(part);
++        if exact.exists() { dir = exact; continue; }
++        let wanted = part.to_str()?;
++        let mut matches = std::fs::read_dir(&dir).ok()?.flatten().filter(|entry| {
++            entry.file_name().to_str().map(|name| name.eq_ignore_ascii_case(wanted)).unwrap_or(false)
++        });
++        dir = matches.next()?.path();
++        if matches.next().is_some() { return None; }
++    }
++    Some(dir)
++}
++
+ impl VirtualFilesystemDevice for HostFilesystemDevice {
+     fn open_file(&self, vfs_path: &VfsPath) -> Result<VfsFile<'_>, anyhow::Error> {
+-        let buffer = std::fs::read(self.root_path.join(vfs_path.path()))
++        let buffer = resolve_case(&self.root_path, vfs_path.path()).and_then(|p| std::fs::read(p).ok()).ok_or(())
+             .map_err(|_| VfsError::FileNotFound(vfs_path.path().into()))?;
+         Ok(VfsFile::Buffer(buffer))
+     }
+ 
+     fn exists(&self, vfs_path: &VfsPath) -> bool {
+-        self.root_path.join(vfs_path.path()).exists()
++        resolve_case(&self.root_path, vfs_path.path()).is_some()
+     }
+ 
+     fn write_file(&self, vfs_path: &VfsPath, data: &[u8]) -> Result<(), anyhow::Error> {

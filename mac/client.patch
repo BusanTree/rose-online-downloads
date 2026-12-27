@@ -1,0 +1,1820 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index a7a0b87..048fa23 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1555,7 +1555,6 @@ checksum = "0d6ef0072f8a535281e4876be788938b528e9a1d43900b82c2569af7da799125"
+ [[package]]
+ name = "ecolor"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -1563,7 +1562,6 @@ dependencies = [
+ [[package]]
+ name = "egui"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "ahash",
+  "epaint",
+@@ -1589,7 +1587,6 @@ checksum = "60b1af1c220855b6ceac025d3f6ecdd2b7c4894bfe9cd9bda4fbb4bc7c0d4cf0"
+ [[package]]
+ name = "emath"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "bytemuck",
+ ]
+@@ -1670,7 +1667,6 @@ dependencies = [
+ [[package]]
+ name = "epaint"
+ version = "0.22.0"
+-source = "git+https://github.com/exjam/egui?rev=cc52964889bf41d3268a553836515f7e17fc6e48#cc52964889bf41d3268a553836515f7e17fc6e48"
+ dependencies = [
+  "ab_glyph",
+  "ahash",
+@@ -3637,6 +3633,9 @@ dependencies = [
+  "thiserror",
+  "tokio",
+  "toml",
++ "toml_edit 0.19.15",
++ "ttf-parser",
++ "wgpu",
+  "windows-sys 0.52.0",
+ ]
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index 3422271..0586665 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,11 @@
+ name = "rose-offline-client"
+ version = "0.1.0"
+ edition = "2021"
++autobins = false
++
++[[bin]]
++name = "rose-offline-client"
++path = "src/mac_app.rs"
+ 
+ [dependencies]
+ anyhow = "1.0.4"
+@@ -37,6 +42,9 @@ serde = "1.0"
+ thiserror = "1.0"
+ tokio = { version = "1.17", features = ["rt", "net", "sync", "macros", "io-util"] }
+ toml = "0.7.2"
++toml_edit = "0.19"
++wgpu = "0.16.3"
++ttf-parser = "0.25"
+ quick-xml = { version = "0.26.0", features = ["serialize"] }
+ regex = "1"
+ rose-data = { path = "../rose-offline/rose-data" }
+@@ -74,7 +82,7 @@ features = [
+ bevy = { git = "https://github.com/exjam/bevy", rev = "b3b09ca110d42b406e7453ccda8394bc1b03440c" }
+ bevy_egui = { git = "https://github.com/exjam/bevy_egui", rev = "cc94933c647ed4e6cba48a559f70cc69cb2f1708" }
+ dolly = { git = "https://github.com/exjam/dolly", rev = "007862856f95c2b75b1e18ade4f4e35cfe6829a5" }
+-egui = { git = "https://github.com/exjam/egui", rev = "cc52964889bf41d3268a553836515f7e17fc6e48" }
++egui = { path = "../egui/crates/egui" }
+ oddio = { git = "https://github.com/exjam/oddio", rev = "3c20292903fe629d7eab08c1790db70b9fddac96" }
+ pelite = { git = "https://github.com/exjam/pelite", rev = "750b4aea126b1248b46e52cf2b9ad288d01e698c" }
+ winit = { git = "https://github.com/exjam/winit", rev = "5c5519c5c192e1eb6eda5f3420d467131d3273bb" }
+diff --git a/src/audio/mod.rs b/src/audio/mod.rs
+index d98b882..1a70f06 100644
+--- a/src/audio/mod.rs
++++ b/src/audio/mod.rs
+@@ -1,3 +1,5 @@
++use std::sync::{Arc, Mutex};
++
+ use bevy::prelude::{AddAsset, App, Component, IntoSystemConfigs, Last, Plugin, Resource};
+ 
+ mod audio_source;
+@@ -54,55 +56,160 @@ use self::{
+ 
+ pub struct OddioPlugin;
+ 
+-impl Plugin for OddioPlugin {
+-    fn build(&self, app: &mut App) {
+-        let host = cpal::default_host();
+-        let device = host
+-            .default_output_device()
+-            .expect("no output device available");
+-        let sample_rate = device.default_output_config().unwrap().sample_rate();
+-        let config = cpal::StreamConfig {
+-            channels: 2,
++/// Renders the root mixer into whatever channel layout / sample format the output device uses.
++struct OutputRenderer {
++    root_mixer: Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++    sample_rate: u32,
++    frames: Vec<[f32; 2]>,
++    reported_signal: bool,
++}
++
++impl OutputRenderer {
++    fn new(
++        root_mixer: Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++        sample_rate: u32,
++    ) -> Self {
++        Self {
++            root_mixer,
+             sample_rate,
+-            buffer_size: cpal::BufferSize::Default,
+-        };
++            frames: Vec::new(),
++            reported_signal: false,
++        }
++    }
+ 
++    fn render(&mut self, num_frames: usize) -> &[[f32; 2]] {
++        self.frames.clear();
++        self.frames.resize(num_frames, [0.0; 2]);
++
++        if let Ok(root_mixer) = self.root_mixer.lock() {
++            oddio::run(&*root_mixer, self.sample_rate, &mut self.frames);
++        }
++
++        if !self.reported_signal {
++            let peak = self
++                .frames
++                .iter()
++                .fold(0.0f32, |peak, [l, r]| peak.max(l.abs()).max(r.abs()));
++            if peak > 0.0001 {
++                self.reported_signal = true;
++                log::info!("Audio: first audible samples sent to output (peak {:.4})", peak);
++            }
++        }
++
++        &self.frames
++    }
++
++    fn write<T: cpal::SizedSample + cpal::FromSample<f32>>(
++        &mut self,
++        data: &mut [T],
++        channels: usize,
++    ) {
++        let frames = self.render(data.len() / channels);
++        for (out, [left, right]) in data.chunks_mut(channels).zip(frames.iter()) {
++            if channels == 1 {
++                out[0] = T::from_sample((left + right) * 0.5);
++            } else {
++                out[0] = T::from_sample(*left);
++                out[1] = T::from_sample(*right);
++                for sample in out[2..].iter_mut() {
++                    *sample = T::from_sample(0.0f32);
++                }
++            }
++        }
++    }
++}
++
++fn build_output_stream<T: cpal::SizedSample + cpal::FromSample<f32>>(
++    device: &cpal::Device,
++    config: &cpal::StreamConfig,
++    mut renderer: OutputRenderer,
++) -> Result<cpal::Stream, anyhow::Error> {
++    let channels = config.channels.max(1) as usize;
++    let stream = device.build_output_stream(
++        config,
++        move |data: &mut [T], _: &cpal::OutputCallbackInfo| renderer.write(data, channels),
++        |err| log::error!("Audio: output stream error: {}", err),
++        None,
++    )?;
++    stream.play()?;
++    Ok(stream)
++}
++
++fn open_output_device(
++    root_mixer: &Arc<Mutex<oddio::SplitSignal<oddio::Mixer<[f32; 2]>>>>,
++) -> Result<(cpal::Stream, u32), anyhow::Error> {
++    let host = cpal::default_host();
++    let device = host
++        .default_output_device()
++        .ok_or_else(|| anyhow::anyhow!("no output device available"))?;
++    let supported = device.default_output_config()?;
++    let sample_format = supported.sample_format();
++    let config = supported.config();
++    let sample_rate = config.sample_rate.0;
++    let renderer = OutputRenderer::new(root_mixer.clone(), sample_rate);
++
++    // Use the device's own mix format, forcing stereo f32 fails on e.g. surround or 16 bit devices
++    let stream = match sample_format {
++        cpal::SampleFormat::F32 => build_output_stream::<f32>(&device, &config, renderer),
++        cpal::SampleFormat::I16 => build_output_stream::<i16>(&device, &config, renderer),
++        cpal::SampleFormat::U16 => build_output_stream::<u16>(&device, &config, renderer),
++        cpal::SampleFormat::I32 => build_output_stream::<i32>(&device, &config, renderer),
++        format => Err(anyhow::anyhow!("unsupported sample format {:?}", format)),
++    }?;
++
++    log::info!(
++        "Audio: opened output device \"{}\" ({:?}, {} Hz, {} channels, {:?})",
++        device.name().unwrap_or_default(),
++        host.id(),
++        sample_rate,
++        config.channels,
++        sample_format,
++    );
++    Ok((stream, sample_rate))
++}
++
++impl Plugin for OddioPlugin {
++    fn build(&self, app: &mut App) {
+         let (mut root_mixer_handle, root_mixer) = oddio::split(oddio::Mixer::new());
+         let (scene_handle, scene) = oddio::split(oddio::SpatialScene::new());
+         root_mixer_handle.control().play(scene);
++        let root_mixer = Arc::new(Mutex::new(root_mixer));
++
++        let sample_rate = match open_output_device(&root_mixer) {
++            Ok((stream, sample_rate)) => {
++                app.insert_non_send_resource(stream);
++                sample_rate
++            }
++            Err(error) => {
++                log::error!("Audio: no sound, could not open output device: {}", error);
+ 
+-        let stream = device
+-            .build_output_stream(
+-                &config,
+-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+-                    let frames = oddio::frame_stereo(data);
+-                    oddio::run(&root_mixer, sample_rate.0, frames);
+-                },
+-                move |err| {
+-                    eprintln!("{}", err);
+-                },
+-                None,
+-            )
+-            .unwrap();
+-        stream.play().unwrap();
+-
+-        app.insert_non_send_resource(stream)
+-            .insert_resource(OddioContext {
+-                mixer: root_mixer_handle,
+-                spatial: scene_handle,
+-                sample_rate: sample_rate.0,
+-            })
+-            .add_asset::<AudioSource>()
+-            .init_asset_loader::<OggLoader>()
+-            .init_asset_loader::<WavLoader>()
+-            .add_systems(
+-                Last,
+-                (
+-                    spatial_sound_gain_changed_system.before(spatial_sound_system),
+-                    spatial_sound_system,
+-                    global_sound_gain_changed_system.before(global_sound_system),
+-                    global_sound_system,
+-                ),
+-            );
++                // Keep consuming audio so that sounds still finish and get cleaned up
++                let sample_rate = 48000;
++                let mut renderer = OutputRenderer::new(root_mixer, sample_rate);
++                std::thread::spawn(move || loop {
++                    renderer.render(sample_rate as usize / 50);
++                    std::thread::sleep(std::time::Duration::from_millis(20));
++                });
++                sample_rate
++            }
++        };
++
++        app.insert_resource(OddioContext {
++            mixer: root_mixer_handle,
++            spatial: scene_handle,
++            sample_rate,
++        })
++        .add_asset::<AudioSource>()
++        .init_asset_loader::<OggLoader>()
++        .init_asset_loader::<WavLoader>()
++        .add_systems(
++            Last,
++            (
++                spatial_sound_gain_changed_system.before(spatial_sound_system),
++                spatial_sound_system,
++                global_sound_gain_changed_system.before(global_sound_system),
++                global_sound_system,
++            ),
++        );
+     }
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 8b8cd73..671055b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -43,6 +43,7 @@ pub mod components;
+ pub mod effect_loader;
+ pub mod events;
+ pub mod exe_resource_loader;
++pub mod localization;
+ pub mod model_loader;
+ pub mod protocol;
+ pub mod render;
+@@ -63,6 +64,10 @@ use events::{
+     SkillHitSoundEvent, SpawnEffectEvent, SpawnProjectileEvent, SystemFuncEvent, UseItemEvent,
+     WorldChatBubbleEvent, WorldConnectionEvent, ZoneEvent,
+ };
++use localization::{
++    apply_language_system, language_hotkey_system, localize_ui_textures_system,
++    ui_language_switch_system, Language, LocalizationState, LocalizedData,
++};
+ use model_loader::ModelLoader;
+ use render::{DamageDigitMaterial, RoseRenderPlugin};
+ use resources::{
+@@ -274,6 +279,8 @@ pub struct GameConfig {
+     pub data_version: String,
+     pub network_version: String,
+     pub ui_version: String,
++    /// Display language, "en" or "ko"
++    pub language: String,
+ }
+ 
+ impl Default for GameConfig {
+@@ -282,6 +289,7 @@ impl Default for GameConfig {
+             data_version: "irose".into(),
+             network_version: "irose".into(),
+             ui_version: "irose".into(),
++            language: Language::default().code().into(),
+         }
+     }
+ }
+@@ -380,6 +388,9 @@ impl Default for SoundConfig {
+ #[derive(Default, Deserialize)]
+ #[serde(default)]
+ pub struct Config {
++    /// Where the configuration was loaded from, in game language changes are saved there
++    #[serde(skip)]
++    pub config_path: Option<PathBuf>,
+     pub account: AccountConfig,
+     pub auto_login: AutoLoginConfig,
+     pub filesystem: FilesystemConfig,
+@@ -402,8 +413,9 @@ pub fn load_config(path: &Path) -> Config {
+         }
+     };
+ 
+-    match toml::from_str(&toml_str) {
+-        Ok(config) => {
++    match toml::from_str::<Config>(&toml_str) {
++        Ok(mut config) => {
++            config.config_path = Some(path.to_path_buf());
+             println!("Read configuration from {}", path.to_string_lossy());
+             config
+         }
+@@ -489,6 +501,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+             (1920.0, 1080.0)
+         };
+ 
++    localization::set_language(Language::from_code(&config.game.language));
++    egui::widget_text::set_text_translator(localization::translate);
++
+     let mut app = App::new();
+ 
+     // Must Initialise asset server before asset plugin
+@@ -513,7 +528,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+                 .set(bevy::render::RenderPlugin {
+                     wgpu_settings: WgpuSettings {
+                         features: WgpuFeatures::TEXTURE_COMPRESSION_BC,
+-                        // backends: Some(Backends::DX12),
++                        backends: Some(bevy::render::settings::Backends::METAL),
+                         ..Default::default()
+                     },
+                 })
+@@ -528,9 +543,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+                 })
+                 .set(bevy::window::WindowPlugin {
+                     primary_window: Some(Window {
+-                        title: "rose-offline-client".to_string(),
++                        title: "Rose Online".to_string(),
+                         present_mode: if config.graphics.disable_vsync {
+-                            bevy::window::PresentMode::Immediate
++                            bevy::window::PresentMode::AutoNoVsync
+                         } else {
+                             bevy::window::PresentMode::Fifo
+                         },
+@@ -1003,6 +1018,28 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+ 
+     app.add_systems(PostUpdate, ui_drag_and_drop_system);
+ 
++    // Language can be changed on every screen
++    app.add_systems(
++        PreUpdate,
++        (
++            language_hotkey_system,
++            apply_language_system,
++            localize_ui_textures_system,
++        )
++            .chain(),
++    );
++    app.add_systems(
++        Update,
++        ui_language_switch_system
++            .run_if(|state: Res<State<AppState>>| {
++                matches!(
++                    state.get(),
++                    AppState::GameLogin | AppState::GameCharacterSelect
++                )
++            })
++            .in_set(UiSystemSets::UiLast),
++    );
++
+     // Setup network
+     let (network_thread_tx, network_thread_rx) =
+         tokio::sync::mpsc::unbounded_channel::<NetworkThreadMessage>();
+@@ -1043,6 +1080,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+ 
+     match config.game.data_version.as_str() {
+         "irose" => {
++            app.insert_resource(LanguageConfigPath(config.config_path.clone()));
+             app.add_systems(Startup, load_game_data_irose);
+         }
+         "custom" => {}
+@@ -1096,32 +1134,52 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+     network_thread.join().ok();
+ }
+ 
++#[derive(bevy::prelude::Resource)]
++struct LanguageConfigPath(Option<PathBuf>);
++
+ fn load_game_data_irose(
+     mut commands: Commands,
+     vfs_resource: Res<VfsResource>,
+     asset_server: Res<AssetServer>,
++    language_config_path: Res<LanguageConfigPath>,
+ ) {
+-    let string_database = rose_data_irose::get_string_database(&vfs_resource.vfs, 1)
+-        .expect("Failed to load string database");
+-
+-    let items = Arc::new(
+-        rose_data_irose::get_item_database(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load item database"),
+-    );
+-    let npcs = Arc::new(
+-        rose_data_irose::get_npc_database(
+-            &vfs_resource.vfs,
+-            string_database.clone(),
+-            &NpcDatabaseOptions {
+-                load_frame_data: false,
+-            },
+-        )
+-        .expect("Failed to load npc database"),
+-    );
+-    let skills = Arc::new(
+-        rose_data_irose::get_skill_database(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load skill database"),
++    // Both languages stay loaded for the lifetime of the app, so changing language is instant
++    // and the &'static str borrowed from the string databases always remain valid.
++    let localized_data = Language::ALL.map(|language| {
++        LocalizedData::load(&vfs_resource.vfs, language).unwrap_or_else(|error| {
++            panic!("Failed to load {} game data: {}", language.code(), error)
++        })
++    });
++    localization::load_game_text(
++        &vfs_resource.vfs,
++        &localized_data[Language::English as usize].string_database,
++        &localized_data[Language::Korean as usize].string_database,
+     );
++    let language = localization::current_language();
++    log::info!("Display language: {}", language.code());
++
++    let LocalizedData {
++        string_database,
++        client_strings,
++        items,
++        npcs,
++        skills,
++        job_class,
++        quests,
++        status_effects,
++        zone_list,
++    } = &localized_data[language as usize];
++    let (string_database, client_strings) = (string_database.clone(), client_strings.clone());
++    let (items, npcs, skills) = (items.clone(), npcs.clone(), skills.clone());
++    let (job_class, quests) = (job_class.clone(), quests.clone());
++    let (status_effects, zone_list) = (status_effects.clone(), zone_list.clone());
++
++    commands.insert_resource(LocalizationState::new(
++        language_config_path.0.clone(),
++        localized_data,
++        language,
++    ));
++
+     let character_motion_database = Arc::new(
+         rose_data_irose::get_character_motion_database(
+             &vfs_resource.vfs,
+@@ -1135,10 +1193,6 @@ fn load_game_data_irose(
+         rose_data_irose::get_zone_database(&vfs_resource.vfs, string_database.clone())
+             .expect("Failed to load zone database"),
+     );
+-    let zone_list = Arc::new(
+-        rose_data_irose::get_zone_list(&vfs_resource.vfs, string_database.clone())
+-            .expect("Failed to load zone list"),
+-    );
+     let sounds = rose_data_irose::get_sound_database(&vfs_resource.vfs)
+         .expect("Failed to load sound database");
+ 
+@@ -1156,33 +1210,23 @@ fn load_game_data_irose(
+         ),
+         animation_event_flags: rose_data_irose::get_animation_event_flags(),
+         character_motion_database,
+-        client_strings: rose_data_irose::get_client_strings(string_database.clone())
+-            .expect("Failed to load client strings"),
++        client_strings,
+         data_decoder: rose_data_irose::get_data_decoder(),
+         effect_database: rose_data_irose::get_effect_database(&vfs_resource.vfs)
+             .expect("Failed to load effect database"),
+         items,
+-        job_class: Arc::new(
+-            rose_data_irose::get_job_class_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load job class database"),
+-        ),
++        job_class,
+         npcs,
+         products: Arc::new(
+             rose_data_irose::get_product_database(&vfs_resource.vfs)
+                 .expect("Failed to load product database"),
+         ),
+-        quests: Arc::new(
+-            rose_data_irose::get_quest_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load quest database"),
+-        ),
++        quests,
+         skills,
+         skybox: rose_data_irose::get_skybox_database(&vfs_resource.vfs)
+             .expect("Failed to load skybox database"),
+         sounds,
+-        status_effects: Arc::new(
+-            rose_data_irose::get_status_effect_database(&vfs_resource.vfs, string_database.clone())
+-                .expect("Failed to load status effect database"),
+-        ),
++        status_effects,
+         string_database,
+         zones,
+         zone_list,
+@@ -1279,16 +1323,10 @@ fn load_common_game_data(
+     ));
+ 
+     let mut fonts = egui::FontDefinitions::default();
+-    fonts.font_data.insert(
+-        "Ubuntu-M".to_owned(),
+-        egui::FontData::from_static(include_bytes!("fonts/Ubuntu-M.ttf")),
+-    );
++    let latin = fonts.families[&egui::FontFamily::Proportional].clone();
++    fonts.families.insert(egui::FontFamily::Name("Ubuntu-M".into()), latin);
+ 
+-    fonts
+-        .families
+-        .entry(egui::FontFamily::Name("Ubuntu-M".into()))
+-        .or_default()
+-        .insert(0, "Ubuntu-M".to_owned());
++    localization::add_korean_font(&mut fonts);
+ 
+     egui_context.ctx_mut().set_fonts(fonts);
+ 
+diff --git a/src/localization/ko.tsv b/src/localization/ko.tsv
+new file mode 100644
+index 0000000..f2e6f97
+--- /dev/null
++++ b/src/localization/ko.tsv
+@@ -0,0 +1,217 @@
++Creating character...	캐릭터 생성 중...
++Creating character	캐릭터를 만들고 있습니다
++Connecting...	접속 중...
++Connecting to game	게임에 접속하고 있습니다
++Connecting to channel	채널에 접속하고 있습니다
++Logging in	로그인하고 있습니다
++{} is not online.	{}님은 접속 중이 아닙니다.
++increased	증가
++decreased	감소
++You have earned {}.	{}을(를) 획득했습니다.
++{} has earned {}.	{}님이 {}을(를) 획득했습니다.
++{} has left the party.	{}님이 파티를 떠났습니다.
++{} has disconnected.	{}님의 접속이 끊어졌습니다.
++Item sharing: {}.	아이템 분배: {}.
++Equal Share	균등 분배
++Distributed by Level	레벨별 분배
++Equal Loot Distribution	아이템 균등 분배
++Acquisition Order	습득 순서
++Transaction failed.	거래에 실패했습니다.
++purchased	구매
++sold	판매
++You are not in a clan.	가입한 클랜이 없습니다.
++Crafting successful!	제조에 성공했습니다!
++Crafting failed.	제조에 실패했습니다.
++Upgrade successful!	제련에 성공했습니다!
++Upgrade failed!	제련에 실패했습니다!
++Disassembly complete!	분해를 완료했습니다!
++[Union Shop]	[조합 상점]
++Waiting...	기다리는 중...
++Invalid target	잘못된 대상입니다
++Event Dialog	이벤트
++Unknown Item	알 수 없는 아이템
++??? [Skill ID: {}]	??? [스킬 번호: {}]
++Brave	용기
++Wisdom	지혜
++Faith	신념
++Justice	정의
++Liberty	자유
++Garnet	가넷
++Amethyst	자수정
++Aquamarine	아쿠아마린
++Diamond	다이아몬드
++Emerald	에메랄드
++Pearl	진주
++Rubi	루비
++Peridot	페리도트
++Sapphire	사파이어
++Opal	오팔
++Topaz	토파즈
++Turquoise	터키석
++Male	남자
++Female	여자
++Error: {}	오류: {}
++Increases maximum HP	최대 HP 증가
++Increases defense	방어력 증가
++Increases carry weight	소지량 증가
++Increases move speed	이동속도 증가
++Increases avoid	회피력 증가
++Increases maximum MP	최대 MP 증가
++Increases hit	명중력 증가
++Increases critical rate	크리티컬 확률 증가
++One-handed weapons	한손무기
++Two-handed weapons	양손무기
++Dual swords	이도류
++Launchers	발사기
++Unarmed attacks	맨손 공격
++Katars	카타르
++Magic staves	마법 지팡이
++Magic wands	마법 봉
++Bows and crossbows	활과 석궁
++Bows	활
++Crossbows	석궁
++Guns	총
++- {}	- {}
++Required Points: {}	필요 포인트: {}
++Penalty	페널티
++Junior	주니어
++Senior	시니어
++Veteran	랜더
++Commander	커맨더
++Deputy Master	서브마스터
++Master	마스터
++Level: {}	레벨: {}
++Job: {}	직업: {}
++Deleted in {}m {}s	{}분 {}초 뒤 삭제
++Clan Invite	클랜 초대
++Accept	수락
++Reject	거절
++Clan Grade	클랜 등급
++Save	저장
++Cancel	취소
++No target selected.	선택한 대상이 없습니다.
++No members available.	표시할 클랜원이 없습니다.
++Status	상태
++Name	이름
++Rank	직위
++Class	직업
++LVL	레벨
++Job {}	직업 {}
++Online	접속
++Offline	미접속
++Select a member first.	먼저 클랜원을 선택하세요.
++Members: {} / {}	클랜원: {} / {}
++Expel	추방
++Demote	강등
++Promote	승급
++Invite	초대
++Leave	탈퇴
++Leave clan?	클랜에서 탈퇴할까요?
++Expel {}?	{}님을 추방할까요?
++Promote {} to {}?	{}님을 {}(으)로 승급시킬까요?
++Demote {} to {}?	{}님을 {}(으)로 강등할까요?
++Confirm	확인
++Clan	클랜
++Clan Info	클랜 정보
++Members	클랜원
++Refused	거절됨
++Deleted	삭제됨
++Friend	친구
++Friend {}	친구 {}
++You	나
++To:{}({})	받는 사람: {}({})
++Face	얼굴
++Head	머리
++Body	몸
++Hands	손
++Feet	발
++Back	등
++Jewellery	장신구
++Weapon	무기
++Sub Weapon	보조무기
++SubWeapon	보조무기
++Consumable	소비
++Gem	보석
++Material	재료
++Quest	퀘스트
++Vehicle	탈것
++Other	기타
++Class #{}	종류 #{}
++Invalid inventory item.	사용할 수 없는 아이템입니다.
++Create Clan	클랜 창설
++Clan Name	클랜 이름
++Slogan	슬로건
++Create	만들기
++Cart	카트
++Castle Gear	캐슬기어
++Equip	착용
++Unequip	해제
++Use	사용
++Drop	버리기
++Item Browser	아이템 검색
++Search:	검색:
++Type:	종류:
++All	전체
++ALL	전체
++Matches: {}	결과: {}
++Quantity:	수량:
++Socket:	소켓:
++Gem:	보석:
++Grade:	등급:
++Type	종류
++ID	번호
++Action	동작
++Give	받기
++Sent: {}	전송: {}
++Failed: not connected	실패: 접속되어 있지 않습니다
++Union Points: {}	조합 포인트: {}
++Buy Price: {}	구매 가격: {}
++Sell Value: {}	판매 가격: {}
++Price: {}	가격: {}
++EXP Distribution:	경험치 분배:
++Item Earning Priority:	아이템 획득 방식:
++HP Gauge (Members)	파티원 HP 표시
++create	파티를 만들자고
++join	파티에
++Party	파티
++Party Level: {}	파티 레벨: {}
++Entrust as Leader	파티장 위임
++Kick Member	파티원 추방
++Leave Party	파티 탈퇴
++Party Options	파티 설정
++Player Shop Setup	개인상점 설정
++Open	영업 중
++Closed	닫힘
++Shop status: {}	상점 상태: {}
++Title: {}	제목: {}
++Title:	제목:
++Inventory	인벤토리
++Add	추가
++Shop Listings	판매 목록
++Selected slots: {}/{}	선택한 칸: {}/{}
++Qty	수량
++Price	가격
++Remove	삭제
++Open Shop	상점 열기
++Shop open request sent.	상점 열기를 요청했습니다.
++Close Shop	상점 닫기
++Close Window	창 닫기
++Settings	설정
++Sound	소리
++Language	언어
++Language:	언어:
++Sound:	소리:
++Enabled	켜기
++Global Volume:	전체 음량:
++Background Music:	배경음악:
++Player Footsteps:	내 발소리:
++Other Footsteps:	다른 발소리:
++Player Combat:	내 전투음:
++Other Combat:	다른 전투음:
++NPC Sounds:	NPC 소리:
++Interface Sounds:	인터페이스 소리:
++At max level	최고 레벨입니다
++Not enough skill points	스킬 포인트가 부족합니다
++Job requirement not met	직업 조건이 맞지 않습니다
++Skill Tree	스킬트리
++Up	레벨 올리기
+diff --git a/src/localization/mod.rs b/src/localization/mod.rs
+new file mode 100644
+index 0000000..d902d82
+--- /dev/null
++++ b/src/localization/mod.rs
+@@ -0,0 +1,606 @@
++//! Runtime language switching between the original English and the official Korean game text.
++//!
++//! * Game data (items, skills, npcs, quests, conversations, ...) comes from the language columns
++//!   which are already part of the original STL / LTB files, both languages are kept loaded.
++//! * Text hard coded in this client is translated when it is displayed, using ko.tsv.
++//! * Text painted into the ui textures is replaced by swapping in textures from LANG/KO.
++
++use std::{
++    borrow::Cow,
++    collections::HashMap,
++    path::{Path, PathBuf},
++    sync::{
++        atomic::{AtomicU8, Ordering},
++        Arc, OnceLock, RwLock,
++    },
++};
++
++use bevy::{
++    asset::LoadState,
++    prelude::{
++        AssetServer, Assets, Handle, Image, Input, KeyCode, Query, Res, ResMut, Resource, Without,
++    },
++};
++use bevy_egui::{egui, EguiContexts};
++use regex::Regex;
++
++use rose_data::{
++    ClientStrings, ItemDatabase, JobClassDatabase, NpcDatabase, NpcDatabaseOptions, QuestDatabase,
++    SkillDatabase, StatusEffectDatabase, StringDatabase, ZoneList,
++};
++use rose_file_readers::{LtbFile, VirtualFilesystem};
++use rose_game_common::components::{DroppedItem, ItemDrop, Npc};
++
++use crate::{
++    components::ClientEntityName,
++    resources::{GameData, UiResources},
++};
++
++#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
++#[repr(u8)]
++pub enum Language {
++    #[default]
++    English = 0,
++    Korean = 1,
++}
++
++impl Language {
++    pub const ALL: [Language; 2] = [Language::English, Language::Korean];
++
++    pub fn from_code(code: &str) -> Self {
++        match code.trim().to_ascii_lowercase().as_str() {
++            "ko" | "kr" | "ko-kr" | "korean" | "한국어" => Language::Korean,
++            _ => Language::English,
++        }
++    }
++
++    pub fn code(self) -> &'static str {
++        match self {
++            Language::English => "en",
++            Language::Korean => "ko",
++        }
++    }
++
++    pub fn native_name(self) -> &'static str {
++        match self {
++            Language::English => "English",
++            Language::Korean => "한국어",
++        }
++    }
++
++    pub fn toggled(self) -> Self {
++        match self {
++            Language::English => Language::Korean,
++            Language::Korean => Language::English,
++        }
++    }
++
++    /// Language column in STL files
++    pub fn stl_index(self) -> usize {
++        match self {
++            Language::Korean => 0,
++            Language::English => 1,
++        }
++    }
++
++    /// Language column in LTB files, column 0 is the row key
++    fn ltb_column(self) -> usize {
++        self.stl_index() + 1
++    }
++}
++
++static CURRENT_LANGUAGE: AtomicU8 = AtomicU8::new(Language::English as u8);
++
++pub fn current_language() -> Language {
++    if CURRENT_LANGUAGE.load(Ordering::Relaxed) == Language::Korean as u8 {
++        Language::Korean
++    } else {
++        Language::English
++    }
++}
++
++/// Request a language, hard coded text changes immediately and apply_language_system
++/// updates everything else within the same frame.
++pub fn set_language(language: Language) {
++    CURRENT_LANGUAGE.store(language as u8, Ordering::Relaxed);
++}
++
++struct Template {
++    regex: Regex,
++    literal_length: usize,
++    translation: String,
++}
++
++struct Dictionary {
++    exact: HashMap<String, String>,
++    templates: Vec<Template>,
++    /// Exact translations collected from the original game data
++    game_text: RwLock<HashMap<String, String>>,
++    cache: RwLock<HashMap<String, Option<Arc<str>>>>,
++}
++
++const MAX_CACHE_ENTRIES: usize = 4096;
++
++fn dictionary() -> &'static Dictionary {
++    static DICTIONARY: OnceLock<Dictionary> = OnceLock::new();
++    DICTIONARY.get_or_init(|| Dictionary::parse(include_str!("ko.tsv")))
++}
++
++impl Dictionary {
++    fn parse(source: &str) -> Self {
++        let mut exact = HashMap::new();
++        let mut templates = Vec::new();
++
++        for line in source.lines() {
++            if line.is_empty() || line.starts_with('#') {
++                continue;
++            }
++            let Some((english, korean)) = line.split_once('\t') else {
++                continue;
++            };
++            let english = english.replace("\\n", "\n");
++            let korean = korean.replace("\\n", "\n");
++
++            if english.contains("{}") {
++                let literals: Vec<&str> = english.split("{}").collect();
++                let pattern = literals
++                    .iter()
++                    .map(|literal| regex::escape(literal))
++                    .collect::<Vec<_>>()
++                    .join("(.+?)");
++                templates.push(Template {
++                    regex: Regex::new(&format!("^(?s:{})$", pattern))
++                        .expect("Invalid translation template"),
++                    literal_length: literals.iter().map(|literal| literal.len()).sum(),
++                    translation: korean,
++                });
++            } else {
++                exact.insert(english, korean);
++            }
++        }
++
++        // Prefer the most specific template
++        templates.sort_by_key(|template| std::cmp::Reverse(template.literal_length));
++
++        Self {
++            exact,
++            templates,
++            game_text: RwLock::default(),
++            cache: RwLock::default(),
++        }
++    }
++
++    fn lookup_exact(&self, text: &str) -> Option<String> {
++        self.exact
++            .get(text)
++            .cloned()
++            .or_else(|| self.game_text.read().unwrap().get(text.trim()).cloned())
++    }
++
++    fn lookup(&self, text: &str) -> Option<String> {
++        if let Some(translated) = self.lookup_exact(text) {
++            return Some(translated);
++        }
++
++        self.templates.iter().find_map(|template| {
++            let captures = template.regex.captures(text)?;
++            let arguments: Vec<String> = captures
++                .iter()
++                .skip(1)
++                .map(|capture| {
++                    let argument = capture.map_or("", |capture| capture.as_str());
++                    self.lookup_exact(argument)
++                        .unwrap_or_else(|| argument.to_string())
++                })
++                .collect();
++            Some(expand_template(&template.translation, &arguments))
++        })
++    }
++
++    fn lookup_cached(&self, text: &str) -> Option<Arc<str>> {
++        if let Some(cached) = self.cache.read().unwrap().get(text) {
++            return cached.clone();
++        }
++
++        let translated: Option<Arc<str>> = self.lookup(text).map(Into::into);
++        let mut cache = self.cache.write().unwrap();
++        if cache.len() >= MAX_CACHE_ENTRIES {
++            cache.clear();
++        }
++        cache.insert(text.to_string(), translated.clone());
++        translated
++    }
++}
++
++fn expand_template(template: &str, arguments: &[String]) -> String {
++    let mut result = String::with_capacity(template.len() + 32);
++    let mut next_argument = 0;
++    let mut remaining = template;
++
++    while let Some(start) = remaining.find('{') {
++        result.push_str(&remaining[..start]);
++        let after = &remaining[start + 1..];
++        let Some(end) = after.find('}') else {
++            result.push_str(&remaining[start..]);
++            return result;
++        };
++
++        let index = if end == 0 {
++            next_argument += 1;
++            Some(next_argument - 1)
++        } else {
++            after[..end].parse::<usize>().ok()
++        };
++        if let Some(argument) = index.and_then(|index| arguments.get(index)) {
++            result.push_str(argument);
++        }
++        remaining = &after[end + 1..];
++    }
++
++    result.push_str(remaining);
++    result
++}
++
++/// Translate displayed text to the current language, None when there is nothing to translate.
++pub fn translate(text: &str) -> Option<String> {
++    if current_language() != Language::Korean || !text.bytes().any(|b| b.is_ascii_alphabetic()) {
++        return None;
++    }
++
++    dictionary()
++        .lookup_cached(text)
++        .map(|translated| translated.to_string())
++}
++
++pub fn tr(text: &str) -> Cow<'_, str> {
++    translate(text).map_or(Cow::Borrowed(text), Cow::Owned)
++}
++
++/// Translate lines spoken by npcs, only matches complete lines from the original game data.
++pub fn tr_game_text(text: String) -> String {
++    if current_language() != Language::Korean || text.len() < 8 {
++        return text;
++    }
++    let translated = dictionary().game_text.read().unwrap().get(text.trim()).cloned();
++    translated.unwrap_or(text)
++}
++
++/// Conversation text in the current language, falls back to English when it has no translation.
++pub fn get_ltb_string(ltb: &LtbFile, row: usize) -> Option<String> {
++    let language = current_language();
++    ltb.get_string(row, language.ltb_column())
++        .filter(|text| language == Language::English || !text.trim().is_empty())
++        .or_else(|| ltb.get_string(row, Language::English.ltb_column()))
++}
++
++/// The parts of GameData which contain text.
++pub struct LocalizedData {
++    pub string_database: Arc<StringDatabase>,
++    pub client_strings: Arc<ClientStrings>,
++    pub items: Arc<ItemDatabase>,
++    pub npcs: Arc<NpcDatabase>,
++    pub skills: Arc<SkillDatabase>,
++    pub job_class: Arc<JobClassDatabase>,
++    pub quests: Arc<QuestDatabase>,
++    pub status_effects: Arc<StatusEffectDatabase>,
++    pub zone_list: Arc<ZoneList>,
++}
++
++impl LocalizedData {
++    pub fn load(vfs: &VirtualFilesystem, language: Language) -> Result<Self, anyhow::Error> {
++        let string_database =
++            rose_data_irose::get_string_database(vfs, language.stl_index())?;
++
++        Ok(Self {
++            client_strings: rose_data_irose::get_client_strings(string_database.clone())?,
++            items: Arc::new(rose_data_irose::get_item_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            npcs: Arc::new(rose_data_irose::get_npc_database(
++                vfs,
++                string_database.clone(),
++                &NpcDatabaseOptions {
++                    load_frame_data: false,
++                },
++            )?),
++            skills: Arc::new(rose_data_irose::get_skill_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            job_class: Arc::new(rose_data_irose::get_job_class_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            quests: Arc::new(rose_data_irose::get_quest_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            status_effects: Arc::new(rose_data_irose::get_status_effect_database(
++                vfs,
++                string_database.clone(),
++            )?),
++            zone_list: Arc::new(rose_data_irose::get_zone_list(
++                vfs,
++                string_database.clone(),
++            )?),
++            string_database,
++        })
++    }
++}
++
++/// Add exact translations for text which is sent by the server or built from data names.
++pub fn load_game_text(vfs: &VirtualFilesystem, english: &StringDatabase, korean: &StringDatabase) {
++    let mut game_text = dictionary().game_text.write().unwrap();
++
++    for path in [
++        "3DDATA/AI/ULNGTB_AI.LTB",
++        "3DDATA/QUESTDATA/ULNGTB_QST.LTB",
++    ] {
++        match vfs.read_file::<LtbFile, _>(path) {
++            Ok(ltb) => {
++                for row in 0..ltb.rows {
++                    if let (Some(english), Some(korean)) = (
++                        ltb.get_string(row, Language::English.ltb_column()),
++                        ltb.get_string(row, Language::Korean.ltb_column()),
++                    ) {
++                        game_text.insert(english.trim().to_string(), korean.trim().to_string());
++                    }
++                }
++            }
++            Err(error) => log::warn!("Failed to load translations from {}: {}", path, error),
++        }
++    }
++
++    for key in english.ability.keys() {
++        if let (Some(english), Some(korean)) = (
++            english.ability.get_text_string(english.language, key),
++            korean.ability.get_text_string(korean.language, key),
++        ) {
++            if english.bytes().any(|b| b.is_ascii_alphabetic()) {
++                game_text.insert(english.trim().to_string(), korean.trim().to_string());
++            }
++        }
++    }
++
++    dictionary().cache.write().unwrap().clear();
++}
++
++struct LocalizedTexture {
++    target: Handle<Image>,
++    korean_handle: Handle<Image>,
++    images: Option<[Image; 2]>,
++    shown: Language,
++}
++
++#[derive(Resource)]
++pub struct LocalizationState {
++    pub config_path: Option<PathBuf>,
++    pub data: [LocalizedData; 2],
++    applied: Language,
++    textures: Option<Vec<LocalizedTexture>>,
++}
++
++impl LocalizationState {
++    pub fn new(config_path: Option<PathBuf>, data: [LocalizedData; 2], applied: Language) -> Self {
++        Self {
++            config_path,
++            data,
++            applied,
++            textures: None,
++        }
++    }
++}
++
++/// UI textures with English text for which there is a Korean replacement
++const LOCALIZED_TEXTURES: &[&str] = &[
++    "CHAT", "CREATEAVT", "LOGIN", "MSGBOX", "SELECTSVR", "SKILLTREEDLG", "UI03", "UI07",
++    "UI08", "UI09", "UI10", "UI11", "UI12", "UI19", "UI20", "UI21",
++];
++
++pub fn language_hotkey_system(keyboard_input: Res<Input<KeyCode>>) {
++    if keyboard_input.just_pressed(KeyCode::F11)
++        || (keyboard_input.pressed(KeyCode::ControlLeft) && keyboard_input.just_pressed(KeyCode::L)) {
++        set_language(current_language().toggled());
++    }
++}
++
++pub fn apply_language_system(
++    state: Option<ResMut<LocalizationState>>,
++    game_data: Option<ResMut<GameData>>,
++    mut query_npc_names: Query<(&Npc, &mut ClientEntityName)>,
++    mut query_item_names: Query<(&ItemDrop, &mut ClientEntityName), Without<Npc>>,
++) {
++    let (Some(mut state), Some(mut game_data)) = (state, game_data) else {
++        return;
++    };
++    let language = current_language();
++    if state.applied == language {
++        return;
++    }
++    state.applied = language;
++
++    let data = &state.data[language as usize];
++    game_data.string_database = data.string_database.clone();
++    game_data.client_strings = data.client_strings.clone();
++    game_data.items = data.items.clone();
++    game_data.npcs = data.npcs.clone();
++    game_data.skills = data.skills.clone();
++    game_data.job_class = data.job_class.clone();
++    game_data.quests = data.quests.clone();
++    game_data.status_effects = data.status_effects.clone();
++    game_data.zone_list = data.zone_list.clone();
++
++    // Names are copied into entities when they spawn, changing them also recreates name tags
++    for (npc, mut name) in query_npc_names.iter_mut() {
++        if let Some(npc_data) = game_data.npcs.get_npc(npc.id) {
++            name.name = npc_data.name.to_string();
++        }
++    }
++    for (item_drop, mut name) in query_item_names.iter_mut() {
++        if let Some(DroppedItem::Item(item)) = item_drop.item.as_ref() {
++            if let Some(item_data) = game_data.items.get_base_item(item.get_item_reference()) {
++                name.name = item_data.name.to_string();
++            }
++        }
++    }
++
++    log::info!("Language changed to {}", language.code());
++
++    if let Some(config_path) = state.config_path.as_ref() {
++        if let Err(error) = save_language(config_path, language) {
++            log::warn!(
++                "Failed to save language to {}: {}",
++                config_path.to_string_lossy(),
++                error
++            );
++        }
++    }
++}
++
++/// Swaps the image contents of ui textures, so every existing sprite follows the language.
++pub fn localize_ui_textures_system(
++    state: Option<ResMut<LocalizationState>>,
++    ui_resources: Option<Res<UiResources>>,
++    asset_server: Res<AssetServer>,
++    mut images: ResMut<Assets<Image>>,
++) {
++    let (Some(mut state), Some(ui_resources)) = (state, ui_resources) else {
++        return;
++    };
++
++    let textures = state.textures.get_or_insert_with(|| {
++        // The same texture can be used by several sprite sheets, only swap it once
++        let mut seen = std::collections::HashSet::new();
++        ui_resources
++            .sprite_sheets
++            .iter()
++            .filter_map(|(_, sheet)| sheet.as_ref())
++            .flat_map(|sheet| sheet.loaded_textures.iter())
++            .filter_map(|texture| {
++                let path = asset_server.get_handle_path(&texture.handle)?;
++                let name = path.path().file_stem()?.to_str()?.to_ascii_uppercase();
++                LOCALIZED_TEXTURES
++                    .contains(&name.as_str())
++                    .then_some(())
++                    .filter(|_| seen.insert(name.clone()))
++                    .map(|_| LocalizedTexture {
++                        target: texture.handle.clone(),
++                        korean_handle: asset_server.load(format!("LANG/KO/{}.DDS", name)),
++                        images: None,
++                        shown: Language::English,
++                    })
++            })
++            .collect()
++    });
++
++    let language = current_language();
++    textures.retain(|texture| {
++        !matches!(
++            asset_server.get_load_state(&texture.korean_handle),
++            LoadState::Failed
++        )
++    });
++
++    for texture in textures.iter_mut() {
++        if texture.images.is_none() {
++            let (Some(english), Some(korean)) = (
++                images.get(&texture.target),
++                images.get(&texture.korean_handle),
++            ) else {
++                continue;
++            };
++            texture.images = Some([english.clone(), korean.clone()]);
++        }
++
++        if texture.shown != language {
++            if let Some(localized) = texture.images.as_ref() {
++                let _ = images.set(&texture.target, localized[language as usize].clone());
++                texture.shown = language;
++            }
++        }
++    }
++}
++
++fn save_language(path: &Path, language: Language) -> Result<(), anyhow::Error> {
++    let source = std::fs::read_to_string(path)?;
++    let updated = update_language_in_toml(&source, language)?;
++    if updated != source {
++        let temporary_path = path.with_extension("toml.tmp");
++        std::fs::write(&temporary_path, updated)?;
++        std::fs::rename(&temporary_path, path)?;
++    }
++    Ok(())
++}
++
++/// Only touches [game] language, everything else including comments is preserved.
++fn update_language_in_toml(source: &str, language: Language) -> Result<String, anyhow::Error> {
++    let mut document = source.parse::<toml_edit::Document>()?;
++    if !document.contains_key("game") {
++        document["game"] = toml_edit::table();
++    }
++    document["game"]["language"] = toml_edit::value(language.code());
++    Ok(document.to_string())
++}
++
++/// Small always visible switch for the screens which have no options menu.
++pub fn ui_language_switch_system(mut egui_context: EguiContexts) {
++    egui::Area::new("language_switch")
++        .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
++        .order(egui::Order::Foreground)
++        .show(egui_context.ctx_mut(), |ui| {
++            egui::Frame::window(ui.style()).show(ui, |ui| {
++                ui.horizontal(|ui| {
++                    draw_language_selector(ui);
++                    ui.weak("F11");
++                });
++            });
++        });
++}
++
++pub fn draw_language_selector(ui: &mut egui::Ui) {
++    let mut language = current_language();
++    for option in Language::ALL {
++        if ui
++            .selectable_value(&mut language, option, option.native_name())
++            .clicked()
++        {
++            set_language(option);
++        }
++    }
++}
++
++/// Read a Korean face from the user's Mac, never redistribute system fonts.
++pub fn korean_font() -> Option<egui::FontData> {
++    for path in [
++        "/System/Library/Fonts/AppleSDGothicNeo.ttc",
++        "/System/Library/Fonts/Supplemental/AppleGothic.ttf",
++        "/Library/Fonts/AppleGothic.ttf",
++        "client-data/LANG/NanumGothic-Regular.ttf",
++    ] {
++        let Ok(bytes) = std::fs::read(path) else { continue };
++        let mut best = None;
++        for index in 0..ttf_parser::fonts_in_collection(&bytes).unwrap_or(1) {
++            let Ok(face) = ttf_parser::Face::parse(&bytes, index) else { continue };
++            if !"한국어".chars().all(|c| face.glyph_index(c).is_some()) { continue; }
++            let distance = face.weight().to_number().abs_diff(400);
++            best = Some(best.map_or((distance, index), |prev| std::cmp::min(prev, (distance, index))));
++        }
++        if let Some((_, index)) = best {
++            let mut font = egui::FontData::from_owned(bytes);
++            font.index = index;
++            return Some(font);
++        }
++    }
++    None
++}
++
++pub fn add_korean_font(fonts: &mut egui::FontDefinitions) {
++    if let Some(font) = korean_font() {
++        let name = "Mac Hangul".to_owned();
++        fonts.font_data.insert(name.clone(), font);
++        for family in fonts.families.values_mut() { family.push(name.clone()); }
++    } else {
++        log::warn!("No Hangul font was found. Install the Korean system fonts.");
++    }
++}
+diff --git a/src/mac_app.rs b/src/mac_app.rs
+new file mode 100644
+index 0000000..4aa8370
+--- /dev/null
++++ b/src/mac_app.rs
+@@ -0,0 +1,110 @@
++//! Native macOS entry point. Load only the user's local files, never account presets.
++use anyhow::{anyhow, ensure, Context, Result};
++use rose_file_readers::resolve_case;
++use rose_offline_client::{localization, run_game, Config, FilesystemDeviceConfig, SystemsConfig};
++use std::{env, fs, path::{Path, PathBuf}, process::Command};
++
++fn locate(root: &Path, name: &str) -> Result<PathBuf> {
++    resolve_case(root, Path::new(name)).ok_or_else(|| anyhow!("파일 또는 폴더를 찾을 수 없습니다: {}", name))
++}
++
++fn find_root(path: &Path) -> Option<PathBuf> {
++    let path = path.canonicalize().ok()?;
++    [Some(path.as_path()), path.parent()].into_iter().flatten().find(|p| {
++        locate(p, "client-data/data.idx").is_ok() && locate(p, "config/client.toml").is_ok()
++    }).map(Path::to_path_buf)
++}
++
++fn select_root() -> Result<Option<PathBuf>> {
++    if let Some(path) = env::var_os("ROSE_HOME") {
++        return find_root(Path::new(&path)).map(Some).context("ROSE_HOME: 올바른 RoseOnline 폴더가 아닙니다.");
++    }
++    let exe = env::current_exe()?;
++    if let Some(root) = exe.ancestors().nth(4).and_then(find_root) { return Ok(Some(root)); }
++    let result = Command::new("/usr/bin/osascript").args(["-e",
++        r#"POSIX path of (choose folder with prompt "client-data와 config가 들어 있는 기존 RoseOnline 폴더를 선택하세요.")"#
++    ]).output()?;
++    if !result.status.success() { return Ok(None); }
++    let folder = String::from_utf8(result.stdout)?;
++    find_root(Path::new(folder.trim_end_matches('\n'))).map(Some)
++        .context("RoseOnline 폴더 안에 client-data/data.idx와 config/client.toml이 필요합니다.")
++}
++
++fn read_config(root: &Path) -> Result<Config> {
++    let file = locate(root, "config/client.toml")?;
++    let source = fs::read_to_string(&file).context("client.toml 읽기 실패")?;
++    let mut config: Config = toml::from_str(source.trim_start_matches('\u{feff}'))
++        .map_err(|_| anyhow!("config/client.toml 형식을 확인하세요."))?;
++    config.config_path = Some(file);
++    config.account = Default::default();
++    config.auto_login = Default::default();
++    config.filesystem.devices = vec![FilesystemDeviceConfig::Vfs(
++        locate(root, "client-data/data.idx")?.to_string_lossy().into_owned()
++    )];
++    if let Ok(mips) = locate(root, "client-data/rose mips") {
++        config.filesystem.devices.push(FilesystemDeviceConfig::Directory(mips.to_string_lossy().into_owned()));
++    }
++    Ok(config)
++}
++
++fn smoke() -> Result<()> {
++    let temp = env::temp_dir().join(format!("Rose 클라이언트 {}", std::process::id()));
++    fs::create_dir(&temp)?;
++    let result = (|| -> Result<()> {
++        fs::create_dir_all(temp.join("Client-Data/Rose Mips"))?;
++        fs::create_dir(temp.join("Config"))?;
++        fs::write(temp.join("Client-Data/DATA.IDX"), [])?;
++        fs::write(temp.join("Config/CLIENT.toml"), "[server]\nip = '127.0.0.1'\nport = 29000\n[game]\nlanguage = 'ko'\n[sound]\nenabled = true\n")?;
++        let root = find_root(&temp.join("Client-Data")).context("folder lookup")?;
++        let config = read_config(&root)?;
++        ensure!(config.server.ip == "127.0.0.1" && config.server.port == 29000);
++        ensure!(config.filesystem.devices.len() == 2 && !config.auto_login.enabled && config.sound.enabled);
++        ensure!(resolve_case(&root, Path::new("../wrong")).is_none());
++        localization::set_language(localization::Language::from_code(&config.game.language));
++        ensure!(localization::translate("Settings").as_deref() == Some("설정"));
++        ensure!(localization::korean_font().is_some(), "Missing system Hangul font");
++        Ok(())
++    })();
++    fs::remove_dir_all(temp)?;
++    result?;
++    println!("RoseOnline {} {}-apple-darwin: config / paths / Hangul OK (no game data, network or GPU)", env!("CARGO_PKG_VERSION"), env::consts::ARCH);
++    Ok(())
++}
++
++fn metal_probe() -> Result<()> {
++    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends: wgpu::Backends::METAL, ..Default::default() });
++    let mut supported = false;
++    for adapter in instance.enumerate_adapters(wgpu::Backends::METAL) {
++        let bc = adapter.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
++        println!("Metal: {} BC textures: {}", adapter.get_info().name, bc);
++        supported |= bc;
++    }
++    ensure!(supported, "Metal + BC adapter not available");
++    Ok(())
++}
++
++fn launch() -> Result<()> {
++    let Some(root) = select_root()? else { return Ok(()) };
++    env::set_current_dir(&root)?;
++    let config = read_config(&root)?;
++    metal_probe().context("Metal과 BC 압축 텍스처를 지원하는 그래픽 장치가 필요합니다.")?;
++    run_game(&config, SystemsConfig::default());
++    Ok(())
++}
++
++fn main() -> Result<()> {
++    match env::args().nth(1).as_deref() {
++        Some("--mac-smoke-test") => smoke(),
++        Some("--mac-metal-probe") => metal_probe(),
++        Some("--version") => { println!("RoseOnline {} {}-apple-darwin", env!("CARGO_PKG_VERSION"), env::consts::ARCH); Ok(()) },
++        _ => {
++            if let Err(error) = launch() {
++                let _ = Command::new("/usr/bin/osascript").args(["-e", "on run argv", "-e",
++                    "display alert \"Rose Online\" message (item 1 of argv) as critical", "-e", "end run", "--"])
++                    .arg(error.to_string()).status();
++                return Err(error);
++            }
++            Ok(())
++        }
++    }
++}
+diff --git a/src/systems/background_music_system.rs b/src/systems/background_music_system.rs
+index 40d9c84..40fe2ca 100644
+--- a/src/systems/background_music_system.rs
++++ b/src/systems/background_music_system.rs
+@@ -66,7 +66,7 @@ pub fn background_music_system(
+                             commands.entity(entity).despawn();
+                         }
+ 
+-                        if let Some(audio_source) = background_music.night_audio_source.as_ref() {
++                        if let Some(audio_source) = background_music.day_audio_source.as_ref() {
+                             background_music.entity = Some(
+                                 commands
+                                     .spawn((
+diff --git a/src/systems/chat_bubble_system.rs b/src/systems/chat_bubble_system.rs
+index 6f18c17..2cd36b2 100644
+--- a/src/systems/chat_bubble_system.rs
++++ b/src/systems/chat_bubble_system.rs
+@@ -175,13 +175,14 @@ fn split_classic_chat_bubble_text(text: &str) -> Vec<String> {
+         let mut chunks = Vec::new();
+         let mut start = 0usize;
+         let mut len = 0usize;
+-        for (index, _) in source.char_indices() {
+-            if len == CHAT_BUBBLE_TEXT_SPLIT_LENGTH {
++        for (index, c) in source.char_indices() {
++            let width = if c >= '\u{1100}' { 2 } else { 1 };
++            if len + width > CHAT_BUBBLE_TEXT_SPLIT_LENGTH {
+                 chunks.push(source[start..index].to_string());
+                 start = index;
+                 len = 0;
+             }
+-            len += 1;
++            len += width;
+         }
+         chunks.push(source[start..].to_string());
+         chunks
+diff --git a/src/systems/collision_system.rs b/src/systems/collision_system.rs
+index ae680e4..660656f 100644
+--- a/src/systems/collision_system.rs
++++ b/src/systems/collision_system.rs
+@@ -283,6 +283,7 @@ mod tests {
+             skybox_id: None,
+             party_xp_a: 0,
+             party_xp_b: 0,
++            source_zone_path: Default::default(),
+         }
+     }
+ 
+diff --git a/src/systems/conversation_dialog_system.rs b/src/systems/conversation_dialog_system.rs
+index ddacdee..02dfb13 100644
+--- a/src/systems/conversation_dialog_system.rs
++++ b/src/systems/conversation_dialog_system.rs
+@@ -9,6 +9,7 @@ use rose_file_readers::{ConFile, ConMessageType};
+ 
+ use crate::{
+     components::{ClientEntityName, PlayerCharacter, Position},
++    localization::get_ltb_string,
+     events::ConversationDialogEvent,
+     resources::{
+         ConversationDialogState as ConversationDialogResource, GameData, UiResources, UiSprite,
+@@ -293,9 +294,10 @@ impl GeneratedDialog {
+                 ConMessageType::Close
+                 | ConMessageType::PlayerSelect
+                 | ConMessageType::JumpSelect => {
+-                    if let Some(response_text) = game_data
+-                        .ltb_event
+-                        .get_string(message.string_id as usize, 2)
++                    if let Some(response_text) = get_ltb_string(
++                        &game_data.ltb_event,
++                        message.string_id as usize,
++                    )
+                         .map(|message| parse_message(&message, user_context))
+                     {
+                         self.responses.push(GeneratedDialogResponse {
+@@ -312,9 +314,10 @@ impl GeneratedDialog {
+                     }
+                 }
+                 ConMessageType::NextMessage | ConMessageType::ShowMessage => {
+-                    if let Some(message_text) = game_data
+-                        .ltb_event
+-                        .get_string(message.string_id as usize, 2)
++                    if let Some(message_text) = get_ltb_string(
++                        &game_data.ltb_event,
++                        message.string_id as usize,
++                    )
+                         .map(|message| parse_message(&message, user_context))
+                     {
+                         self.message = message_layout_job(None, message_text.as_str());
+diff --git a/src/systems/game_connection_system.rs b/src/systems/game_connection_system.rs
+index 849c362..75cbb54 100644
+--- a/src/systems/game_connection_system.rs
++++ b/src/systems/game_connection_system.rs
+@@ -1012,6 +1012,7 @@ pub fn game_connection_system(
+                 entity_id,
+                 text,
+             }) => {
++                let text = crate::localization::tr_game_text(text);
+                 if let Some(chat_entity) = client_entity_list.get(entity_id) {
+                     commands.add(move |world: &mut World| {
+                         if let Some(name) = world.entity(chat_entity).get::<ClientEntityName>() {
+@@ -1031,7 +1032,10 @@ pub fn game_connection_system(
+                 }
+             }
+             Ok(ServerMessage::ShoutChat { name, text }) => {
+-                chatbox_events.send(ChatboxEvent::Shout(name, text));
++                chatbox_events.send(ChatboxEvent::Shout(
++                    name,
++                    crate::localization::tr_game_text(text),
++                ));
+             }
+             Ok(ServerMessage::Whisper { from, text }) => {
+                 chatbox_events.send(ChatboxEvent::Whisper(from, text));
+diff --git a/src/systems/name_tag_system.rs b/src/systems/name_tag_system.rs
+index 7777082..49284af 100644
+--- a/src/systems/name_tag_system.rs
++++ b/src/systems/name_tag_system.rs
+@@ -257,7 +257,11 @@ fn get_name_tag_cache_key(
+             object.team,
+         )
+     } else if get_npc_union_store_label(game_data, object).is_some() {
+-        format!("{}\n{}", UNION_SHOP_LABEL, object.name.name)
++        format!(
++            "{}\n{}",
++            crate::localization::tr(UNION_SHOP_LABEL),
++            object.name.name
++        )
+     } else if let Some(store) = object.personal_store {
+         store.title.clone()
+     } else if let Some(clan_membership) = &object.clan_membership {
+@@ -375,7 +379,7 @@ fn create_pending_nametag(
+                 job.push(']');
+                 let name = name.trim();
+                 let mut layout_job = if let Some(union_shop_label) = union_shop_label {
+-                    let mut union_shop_label = union_shop_label.to_string();
++                    let mut union_shop_label = crate::localization::tr(union_shop_label).into_owned();
+                     union_shop_label.push('\n');
+ 
+                     egui::epaint::text::LayoutJob::single_section(
+@@ -409,7 +413,7 @@ fn create_pending_nametag(
+                 layout_job
+             } else {
+                 let mut layout_job = if let Some(union_shop_label) = union_shop_label {
+-                    let mut union_shop_label = union_shop_label.to_string();
++                    let mut union_shop_label = crate::localization::tr(union_shop_label).into_owned();
+                     union_shop_label.push('\n');
+ 
+                     egui::epaint::text::LayoutJob::single_section(
+diff --git a/src/ui/ui_chatbox_system.rs b/src/ui/ui_chatbox_system.rs
+index 0ab4db3..894c798 100644
+--- a/src/ui/ui_chatbox_system.rs
++++ b/src/ui/ui_chatbox_system.rs
+@@ -157,6 +157,7 @@ pub fn ui_chatbox_system(
+                 );
+             }
+             ChatboxEvent::Announce(Some(name), text) => {
++                let text = crate::localization::tr(text);
+                 ui_state_chatbox.textbox_layout_job.append(
+                     &format!("{}> {}\n", name, text),
+                     0.0,
+@@ -167,6 +168,7 @@ pub fn ui_chatbox_system(
+                 );
+             }
+             ChatboxEvent::Announce(None, text) => {
++                let text = crate::localization::tr(text);
+                 ui_state_chatbox.textbox_layout_job.append(
+                     &format!("{}\n", text),
+                     0.0,
+@@ -177,6 +179,7 @@ pub fn ui_chatbox_system(
+                 );
+             }
+             ChatboxEvent::System(text) => {
++                let text = crate::localization::tr(text);
+                 ui_state_chatbox.textbox_layout_job.append(
+                     &format!("{}\n", text),
+                     0.0,
+@@ -187,6 +190,7 @@ pub fn ui_chatbox_system(
+                 );
+             }
+             ChatboxEvent::Quest(text) => {
++                let text = crate::localization::tr(text);
+                 ui_state_chatbox.textbox_layout_job.append(
+                     &format!("{}\n", text),
+                     0.0,
+diff --git a/src/ui/ui_item_drop_name_system.rs b/src/ui/ui_item_drop_name_system.rs
+index c87fe29..eba2d01 100644
+--- a/src/ui/ui_item_drop_name_system.rs
++++ b/src/ui/ui_item_drop_name_system.rs
+@@ -70,7 +70,10 @@ pub fn ui_item_drop_name_system(
+                     ),
+                 }
+             }
+-            DroppedItem::Money(money) => (format!("{} Zuly", money.0), egui::Color32::YELLOW),
++            DroppedItem::Money(money) => (
++                crate::localization::tr(&format!("{} Zuly", money.0)).into_owned(),
++                egui::Color32::YELLOW,
++            ),
+         };
+ 
+         let galley = ctx.fonts(|fonts| {
+diff --git a/src/ui/ui_message_box_system.rs b/src/ui/ui_message_box_system.rs
+index bbc5c29..258c493 100644
+--- a/src/ui/ui_message_box_system.rs
++++ b/src/ui/ui_message_box_system.rs
+@@ -83,7 +83,11 @@ pub fn ui_message_box_system(
+             ..Default::default()
+         };
+         job.wrap.max_width = dialog.width - 16.0;
+-        job.append(&message, 0.0, current_text_format.clone());
++        job.append(
++            &crate::localization::tr(&message),
++            0.0,
++            current_text_format.clone(),
++        );
+ 
+         let id = if let Some((in_use, id)) =
+             ui_state.window_ids.iter_mut().find(|(in_use, _)| !in_use)
+diff --git a/src/ui/ui_minimap_system.rs b/src/ui/ui_minimap_system.rs
+index 1da910a..081d163 100644
+--- a/src/ui/ui_minimap_system.rs
++++ b/src/ui/ui_minimap_system.rs
+@@ -53,6 +53,7 @@ pub struct UiStateMinimap {
+     pub is_minimised: bool,
+     pub scroll: Vec2,
+     pub zone_name_pixels_per_point: f32,
++    pub zone_name_language: crate::localization::Language,
+     pub zone_name_text_galley: Option<Arc<egui::Galley>>,
+     pub zone_name_text_expanded_galley: Option<Arc<egui::Galley>>,
+ }
+@@ -116,8 +117,10 @@ pub fn ui_minimap_system(
+ 
+     // If zone has changed, reload the minimap image
+     let pixels_per_point = egui_context.ctx_mut().pixels_per_point();
++    let language = crate::localization::current_language();
+     if ui_state.zone_id != Some(current_zone.id)
+         || pixels_per_point != ui_state.zone_name_pixels_per_point
++        || language != ui_state.zone_name_language
+     {
+         let zone_data = game_data.zone_list.get_zone(current_zone.id);
+         if ui_state.zone_id != Some(current_zone.id) {
+@@ -152,6 +155,7 @@ pub fn ui_minimap_system(
+             zone_name.to_string(),
+         ));
+         ui_state.zone_name_pixels_per_point = pixels_per_point;
++        ui_state.zone_name_language = language;
+     }
+ 
+     if ui_state.minimap_image_size.is_none() {
+diff --git a/src/ui/ui_settings_system.rs b/src/ui/ui_settings_system.rs
+index 2612e41..34af33c 100644
+--- a/src/ui/ui_settings_system.rs
++++ b/src/ui/ui_settings_system.rs
+@@ -2,12 +2,17 @@ use bevy::prelude::{Local, Query, ResMut};
+ use bevy_egui::{egui, EguiContexts};
+ 
+ use crate::{
+-    audio::SoundGain, components::SoundCategory, resources::SoundSettings, ui::UiStateWindows,
++    audio::SoundGain,
++    components::SoundCategory,
++    localization::draw_language_selector,
++    resources::SoundSettings,
++    ui::UiStateWindows,
+ };
+ 
+ #[derive(Copy, Clone, PartialEq, Debug)]
+ enum SettingsPage {
+     Sound,
++    Language,
+ }
+ 
+ pub struct UiStateSettings {
+@@ -35,8 +40,23 @@ pub fn ui_settings_system(
+         .show(egui_context.ctx_mut(), |ui| {
+             ui.horizontal(|ui| {
+                 ui.selectable_value(&mut ui_state_settings.page, SettingsPage::Sound, "Sound");
++                ui.selectable_value(
++                    &mut ui_state_settings.page,
++                    SettingsPage::Language,
++                    "Language / 언어",
++                );
+             });
+ 
++            if ui_state_settings.page == SettingsPage::Language {
++                ui.horizontal(|ui| {
++                    ui.label("Language:");
++                    draw_language_selector(ui);
++                });
++                ui.label("Shortcut: F11 (works on every screen)");
++                ui.label("Messages already shown in the chat window keep their language.");
++                return;
++            }
++
+             egui::Grid::new("sound_settings_gain")
+                 .num_columns(2)
+                 .show(ui, |ui| {
+@@ -74,6 +94,7 @@ pub fn ui_settings_system(
+                     add_category_slider("Player Combat:", SoundCategory::PlayerCombat);
+                     add_category_slider("Other Combat:", SoundCategory::OtherCombat);
+                     add_category_slider("NPC Sounds:", SoundCategory::NpcSounds);
++                    add_category_slider("Interface Sounds:", SoundCategory::Ui);
+ 
+                     if gain_changed {
+                         for (category, mut gain) in query_sounds.iter_mut() {
