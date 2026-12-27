@@ -1403,10 +1403,10 @@ index 0000000..d902d82
 +}
 diff --git a/src/mac_app.rs b/src/mac_app.rs
 new file mode 100644
-index 0000000..4aa8370
+index 0000000..e813ec1
 --- /dev/null
 +++ b/src/mac_app.rs
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,111 @@
 +//! Native macOS entry point. Load only the user's local files, never account presets.
 +use anyhow::{anyhow, ensure, Context, Result};
 +use rose_file_readers::resolve_case;
@@ -1419,9 +1419,10 @@ index 0000000..4aa8370
 +
 +fn find_root(path: &Path) -> Option<PathBuf> {
 +    let path = path.canonicalize().ok()?;
-+    [Some(path.as_path()), path.parent()].into_iter().flatten().find(|p| {
++    let root = [Some(path.as_path()), path.parent()].into_iter().flatten().find(|p| {
 +        locate(p, "client-data/data.idx").is_ok() && locate(p, "config/client.toml").is_ok()
-+    }).map(Path::to_path_buf)
++    }).map(Path::to_path_buf);
++    root
 +}
 +
 +fn select_root() -> Result<Option<PathBuf>> {
