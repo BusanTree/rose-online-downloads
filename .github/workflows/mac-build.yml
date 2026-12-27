@@ -1,0 +1,149 @@
+name: mac-build
+# Builds the open-source client for macOS from pinned public sources + the patches in mac/.
+# No game data, server addresses or secrets are used or published.
+on:
+  push:
+    branches: [mac-build]
+    paths: ['mac/**', '.github/workflows/mac-build.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: mac-build
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject private or non-code content
+        run: |
+          cd mac
+          if find . -type f ! -name '*.patch' ! -name '*.sh' ! -name '*.plist' ! -name '*.txt' ! -name '*.md' | grep .; then echo "unexpected file type"; exit 1; fi
+          if grep -nE 'GIT binary patch' *.patch; then exit 1; fi
+          if grep -rnoE '([0-9]{1,3}\.){3}[0-9]{1,3}' . | grep -vE ':(127\.0\.0\.1|0\.0\.0\.0)$'; then echo "IP address found"; exit 1; fi
+          if grep -rniE '[A-Z]:\\+Users|/Users/[a-z]' .; then echo "personal path found"; exit 1; fi
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mac/out/target
+          key: mac-arm64-1.85.1-${{ github.run_id }}
+          restore-keys: mac-arm64-1.85.1-
+      - name: Build
+        run: bash mac/build.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: always()
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mac/out/target
+          key: mac-arm64-1.85.1-${{ github.run_id }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: build-log
+          path: ${{ runner.temp }}/build.log
+          retention-days: 7
+      - name: Licenses and source pointer
+        run: |
+          cd mac/out/client
+          RES=../../dist/RoseOnline.app/Contents/Resources
+          cargo +1.85.1 metadata --locked --format-version 1 --filter-platform aarch64-apple-darwin > "$RUNNER_TEMP/meta.json"
+          python3 - "$RUNNER_TEMP/meta.json" "$RES/THIRD-PARTY-LICENSES.txt" <<'PY'
+          import json, os, re, sys
+          meta = json.load(open(sys.argv[1]))
+          used = {n["id"] for n in meta["resolve"]["nodes"]}
+          texts, missing = {}, []
+          for p in sorted(meta["packages"], key=lambda p: (p["name"], p["version"])):
+              if p["id"] not in used:
+                  continue
+              root = os.path.dirname(p["manifest_path"])
+              found = False
+              for d in (root, os.path.dirname(root), os.path.dirname(os.path.dirname(root))):
+                  if not os.path.isdir(d):
+                      continue
+                  for f in sorted(os.listdir(d)):
+                      q = os.path.join(d, f)
+                      if re.match(r"(?i)(licen[sc]e|copying|notice|copyright)", f) and os.path.isfile(q):
+                          t = open(q, encoding="utf-8", errors="replace").read().strip()
+                          texts.setdefault(t, []).append(p["name"] + " " + p["version"])
+                          found = True
+                  if found:
+                      break
+              if not found:
+                  missing.append("%s %s: %s %s" % (p["name"], p["version"], p.get("license"), p.get("repository") or ""))
+          with open(sys.argv[2], "w", encoding="utf-8") as o:
+              o.write("Third-party Rust packages used by this application\n\n")
+              if missing:
+                  o.write("Declared license, no license file in package:\n" + "\n".join(missing) + "\n\n")
+              for t, n in texts.items():
+                  o.write("=" * 78 + "\n" + ", ".join(sorted(set(n))) + "\n" + "-" * 78 + "\n" + t + "\n\n")
+          print(len(used), "packages,", len(texts), "license texts,", len(missing), "without file")
+          PY
+          {
+            echo "Complete corresponding source (AGPL-3.0): pinned upstream commits, patches, build script"
+            echo "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/mac"
+          } > "$RES/SOURCE.txt"
+      - name: Sign (ad hoc) and package
+        run: |
+          cd mac/dist
+          plutil -lint RoseOnline.app/Contents/Info.plist
+          xattr -cr RoseOnline.app
+          codesign --force --sign - RoseOnline.app
+          codesign --verify --strict --verbose=2 RoseOnline.app
+          ditto -c -k --keepParent RoseOnline.app RoseOnline-macOS-arm64.zip
+          (cd .. && zip -qr dist/RoseOnline-macOS-source-kit.zip . -x 'out/*' 'dist/*')
+          shasum -a 256 *.zip | tee SHA256SUMS.txt; stat -f '%z %N' *.zip
+          find RoseOnline.app -type f -exec ls -l {} +
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-arm64
+          path: |
+            mac/dist/*.zip
+            mac/dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+  verify:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-arm64
+      - name: Verify package on a clean machine
+        run: |
+          sw_vers; shasum -a 256 -c SHA256SUMS.txt
+          mkdir -p "확인 폴더"; ditto -x -k RoseOnline-macOS-arm64.zip "확인 폴더"
+          APP="확인 폴더/RoseOnline.app"; BIN="$APP/Contents/MacOS/RoseOnline"
+          codesign --verify --strict --verbose=2 "$APP"; codesign -dv "$APP" 2>&1
+          test "$(lipo -archs "$BIN")" = arm64
+          vtool -show-build "$BIN"
+          otool -L "$BIN"
+          if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then echo "non-system library"; exit 1; fi
+          if strings -a "$BIN" | grep -E '/Users/runner'; then echo "build path leaked"; exit 1; fi
+          if find "$APP" -type f | grep -iE '\.(idx|vfs|dds|ogg|wav|mp3|ttf|otf|ttc|zms|stb|stl)$'; then echo "game data found"; exit 1; fi
+          "$BIN" --version
+          "$BIN" --mac-smoke-test
+      - name: Metal probe (informational)
+        continue-on-error: true
+        run: |
+          system_profiler SPDisplaysDataType || true
+          "확인 폴더/RoseOnline.app/Contents/MacOS/RoseOnline" --mac-metal-probe
+      - name: Gatekeeper assessment (informational, not notarized)
+        continue-on-error: true
+        run: spctl --assess --type execute --verbose=4 "확인 폴더/RoseOnline.app"
