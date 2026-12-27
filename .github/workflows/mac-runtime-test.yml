@@ -17,13 +17,17 @@ env:
   CARGO_TERM_COLOR: never
 jobs:
   materials:
-    # Two images only because arm64 capacity is limited, either result is valid on its own
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
+        include:
+          - { os: macos-15-intel, target: x86_64-apple-darwin, cache: mac-x64-1.85.1- }
+          - { os: macos-15, target: aarch64-apple-darwin, cache: mac-arm64-1.85.1- }
+          - { os: macos-26, target: aarch64-apple-darwin, cache: mac-arm64-1.85.1- }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
+    env:
+      TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,8 +38,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             mac/out/target
-          key: mac-arm64-1.85.1-test-${{ github.run_id }}
-          restore-keys: mac-arm64-1.85.1-
+          key: ${{ matrix.cache }}test-${{ github.run_id }}
+          restore-keys: ${{ matrix.cache }}
       - name: Graphics device
         run: |
           sw_vers
@@ -49,13 +53,13 @@ jobs:
           export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/mac/out/target" RUSTUP_TOOLCHAIN=1.85.1 MACOSX_DEPLOYMENT_TARGET=12.0
           export RUSTFLAGS="--cap-lints warn"
           export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols
-          cargo build --release --locked --target aarch64-apple-darwin --example mac_materials
+          cargo build --release --locked --target "$TARGET" --example mac_materials
       - name: Metal adapter
         run: mac/dist/RoseOnline.app/Contents/MacOS/RoseOnline --mac-metal-probe || true
       - name: Render all materials on Metal
         run: |
           (for i in 1 2 3 4 5 6; do sleep 3; screencapture -x "$RUNNER_TEMP/shot-$i.png" || true; done) &
-          mac/out/target/aarch64-apple-darwin/release/examples/mac_materials 2>&1 | tee "$RUNNER_TEMP/mac-materials.log"
+          mac/out/target/"$TARGET"/release/examples/mac_materials 2>&1 | tee "$RUNNER_TEMP/mac-materials.log"
           wait
           grep -F 'ROSE_METAL_PIPELINES_OK frames=120 variants=11/11' "$RUNNER_TEMP/mac-materials.log"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
