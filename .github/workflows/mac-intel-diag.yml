@@ -1,0 +1,65 @@
+name: mac-intel-diag
+# Test only: finds out why the Metal material test shows no frame on the Intel virtual machine.
+on:
+  push:
+    branches: [mac-build]
+    paths: ['.github/workflows/mac-intel-diag.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  TARGET: x86_64-apple-darwin
+jobs:
+  diag:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-26-intel]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mac/out/target
+          key: mac-x64-1.85.1-diag-${{ github.run_id }}
+          restore-keys: mac-x64-1.85.1-
+      - name: Build test with a longer watchdog
+        run: |
+          bash mac/build.sh
+          cd mac/out/client
+          git apply "$GITHUB_WORKSPACE/mac-tests/runtime-test.patch"
+          sed -i '' 's/from_secs(90)/from_secs(480)/' examples/mac_materials.rs
+          grep -n 'from_secs(480)' examples/mac_materials.rs
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/mac/out/target" RUSTUP_TOOLCHAIN=1.85.1 MACOSX_DEPLOYMENT_TARGET=12.0
+          export RUSTFLAGS="--cap-lints warn"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols
+          cargo build --release --locked --target "$TARGET" --example mac_materials
+      - name: Run and sample
+        run: |
+          T="$RUNNER_TEMP"
+          (for i in 1 2 3 4 5 6 7 8; do sleep 20; screencapture -x "$T/shot-$i.png" || true
+             if [ "$i" = 2 ] || [ "$i" = 5 ]; then sample mac_materials 4 -file "$T/sample-$i.txt" >/dev/null 2>&1 || true; fi; done) &
+          set +e
+          mac/out/target/"$TARGET"/release/examples/mac_materials > "$T/mac-materials.log" 2>&1; code=$?
+          echo "exit=$code"; grep -vE 'Metal device features' "$T/mac-materials.log"
+          wait
+          for f in "$T"/sample-*.txt; do echo "== $f"; grep -nE 'Thread_|metal|Metal|wgpu|MTL|nextDrawable|waitUntil|naga|compile' "$f" | head -90; done
+          exit $code
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: intel-diag-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/mac-materials.log
+            ${{ runner.temp }}/shot-*.png
+            ${{ runner.temp }}/sample-*.txt
+          retention-days: 7
