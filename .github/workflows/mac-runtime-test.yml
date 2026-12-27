@@ -1,0 +1,63 @@
+name: mac-runtime-test
+# Test only, nothing here is shipped: renders every custom material on Metal with generated
+# meshes and 1x1 textures and checks that all shader pipelines compile and run.
+on:
+  push:
+    branches: [mac-build]
+    paths: ['mac-tests/**', '.github/workflows/mac-runtime-test.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: mac-runtime-test
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  materials:
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            mac/out/target
+          key: mac-arm64-1.85.1-test-${{ github.run_id }}
+          restore-keys: mac-arm64-1.85.1-
+      - name: Graphics device
+        run: |
+          sw_vers
+          system_profiler SPDisplaysDataType || true
+      - name: Build client and test example
+        run: |
+          bash mac/build.sh
+          cd mac/out/client
+          git apply --check "$GITHUB_WORKSPACE/mac-tests/runtime-test.patch"
+          git apply "$GITHUB_WORKSPACE/mac-tests/runtime-test.patch"
+          export CARGO_TARGET_DIR="$GITHUB_WORKSPACE/mac/out/target" RUSTUP_TOOLCHAIN=1.85.1 MACOSX_DEPLOYMENT_TARGET=12.0
+          export RUSTFLAGS="--cap-lints warn --remap-path-prefix=$HOME=/builder"
+          export CARGO_PROFILE_RELEASE_OPT_LEVEL=1 CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=symbols
+          cargo build --release --locked --target aarch64-apple-darwin --example mac_materials
+      - name: Metal adapter
+        run: mac/dist/RoseOnline.app/Contents/MacOS/RoseOnline --mac-metal-probe || true
+      - name: Render all materials on Metal
+        run: |
+          (for i in 1 2 3 4 5 6; do sleep 3; screencapture -x "$RUNNER_TEMP/shot-$i.png" || true; done) &
+          mac/out/target/aarch64-apple-darwin/release/examples/mac_materials 2>&1 | tee "$RUNNER_TEMP/mac-materials.log"
+          wait
+          grep -F 'ROSE_METAL_PIPELINES_OK frames=120 variants=11/11' "$RUNNER_TEMP/mac-materials.log"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: runtime-test
+          path: |
+            ${{ runner.temp }}/mac-materials.log
+            ${{ runner.temp }}/shot-*.png
+          retention-days: 7
