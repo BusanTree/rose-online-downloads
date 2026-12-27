@@ -1,9 +1,9 @@
 diff --git a/examples/mac_materials.rs b/examples/mac_materials.rs
 new file mode 100644
-index 0000000..3582e7d
+index 0000000..e15ba72
 --- /dev/null
 +++ b/examples/mac_materials.rs
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,253 @@
 +//! CI only: no game data, no network, no audio, no user configuration.
 +//! Apply only to a disposable patched source checkout. Never package this example.
 +use std::{collections::BTreeSet, io::Write, process, sync::atomic::{AtomicBool, Ordering}, time::Duration};
@@ -22,7 +22,8 @@ index 0000000..3582e7d
 +    },
 +};
 +use rose_offline_client::{
-+    render::*, resources::{RenderConfiguration, ZoneTime}, AntiAliasConfig,
++    render::*, resources::{RenderConfiguration, WorldTime, ZoneTime}, AntiAliasConfig,
++    systems::{directional_light_system, update_position_system, world_time_system},
 +};
 +
 +static DEVICE_ERROR: AtomicBool = AtomicBool::new(false);
@@ -222,6 +223,7 @@ index 0000000..3582e7d
 +            passthrough_terrain_textures: false, trail_effect_duration_multiplier: 1.0,
 +            anti_aliasing: AntiAliasConfig::Msaa,
 +        })
++        .init_resource::<WorldTime>()
 +        .init_resource::<ZoneTime>()
 +        .add_plugins(DefaultPlugins
 +            .set(RenderPlugin { wgpu_settings: WgpuSettings {
@@ -240,7 +242,15 @@ index 0000000..3582e7d
 +        .add_plugins(WatchDevice)
 +        .add_plugins(RoseRenderPlugin)
 +        .add_systems(Startup, setup)
-+        .add_systems(Update, animate);
++        // The light uses manual_cascades. Match run_client: Update before PostUpdate and extraction.
++        // No zone or GameData is loaded; the sky uses ZoneTime's no-zone default. RoseRenderPlugin
++        // already registers extraction for the sky, water, particles, digits, trails and world UI.
++        .add_systems(Update, (
++            animate,
++            world_time_system,
++            update_position_system.before(directional_light_system),
++            directional_light_system,
++        ));
 +    let render = app.sub_app_mut(RenderApp);
 +    render.add_systems(Render, verify.in_set(RenderSet::Cleanup));
 +    app.run();
