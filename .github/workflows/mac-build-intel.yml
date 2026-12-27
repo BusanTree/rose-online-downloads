@@ -133,14 +133,15 @@ jobs:
           mkdir -p "확인 폴더"; ditto -x -k RoseOnline-macOS-x86_64.zip "확인 폴더"
           APP="확인 폴더/RoseOnline.app"; BIN="$APP/Contents/MacOS/RoseOnline"
           codesign --verify --strict --verbose=2 "$APP"; codesign -dv "$APP" 2>&1
+          "$BIN" --version
+          "$BIN" --mac-smoke-test
           test "$(lipo -archs "$BIN")" = x86_64
           vtool -show-build "$BIN"
           otool -L "$BIN"
           if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then echo "non-system library"; exit 1; fi
-          if strings -a "$BIN" | grep -E '/Users/runner'; then echo "build path leaked"; exit 1; fi
+          # /Users/runner is GitHub's public build machine account, anything else would be a leak
+          if strings -a "$BIN" | grep -oE '/Users/[A-Za-z0-9._-]+' | sort -u | grep -vx '/Users/runner'; then echo "personal path leaked"; exit 1; fi
           if find "$APP" -type f | grep -iE '\.(idx|vfs|dds|ogg|wav|mp3|ttf|otf|ttc|zms|stb|stl)$'; then echo "game data found"; exit 1; fi
-          "$BIN" --version
-          "$BIN" --mac-smoke-test
       - name: Metal probe (informational)
         continue-on-error: true
         run: |
