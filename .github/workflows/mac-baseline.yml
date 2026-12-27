@@ -1,0 +1,70 @@
+name: mac-baseline
+# Builds unmodified public upstream sources on a standard (free for public repos) Apple Silicon runner.
+# No game data, no server addresses, no secrets.
+on:
+  push:
+    branches: [mac-build]
+    paths: ['.github/workflows/mac-baseline.yml']
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash # enables pipefail
+concurrency:
+  group: mac-baseline
+  cancel-in-progress: true
+env:
+  CLIENT_REPO: https://github.com/shid0x/rose-offline-client.git
+  CLIENT_SHA: b6430a24252ee258cbaac19c7fba01864b9f5505
+  CORE_REPO: https://github.com/shid0x/rose-offline.git
+  CORE_SHA: 89ca156d6df9fc77ac8ae715edab944e32a8f67e
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+  CARGO_NET_RETRY: "5"
+  CARGO_TERM_COLOR: never
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - name: Environment
+        run: |
+          sw_vers; uname -m; sysctl -n hw.ncpu hw.memsize; df -h /
+          xcodebuild -version || true
+          system_profiler SPDisplaysDataType || true
+          rustup --version
+      - name: Rust 1.85.1
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal --target aarch64-apple-darwin
+          rustup default 1.85.1; rustc -vV
+      - name: Fetch pinned upstream
+        run: |
+          mkdir src && cd src
+          for t in "rose-offline-client|$CLIENT_REPO|$CLIENT_SHA" "rose-offline|$CORE_REPO|$CORE_SHA"; do
+            IFS='|' read -r d r s <<< "$t"
+            git init -q "$d"; git -C "$d" fetch -q --depth 1 "$r" "$s"; git -C "$d" checkout -q FETCH_HEAD
+            git -C "$d" log -1 --format="$d %H %cI"
+          done
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src/rose-offline-client/target
+          key: base-1.85.1-o1-${{ hashFiles('src/rose-offline-client/Cargo.lock') }}
+      - name: Build unmodified upstream
+        run: |
+          cd src/rose-offline-client
+          cargo build --release --locked --keep-going --target aarch64-apple-darwin --bin rose-offline-client 2>&1 | tee build.log
+      - name: Inspect binary
+        if: success()
+        run: |
+          B=src/rose-offline-client/target/aarch64-apple-darwin/release/rose-offline-client
+          file "$B"; ls -l "$B"; otool -L "$B"; vtool -show-build "$B"; "$B" --help
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: baseline-log
+          path: src/rose-offline-client/build.log
+          retention-days: 7
