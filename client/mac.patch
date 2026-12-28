@@ -1,10 +1,10 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index e9bf798..fc86eb3 100644
+index 33d07b5..a75955e 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -2,6 +2,11 @@
  name = "rose-offline-client"
- version = "0.2.0"
+ version = "0.2.1"
  edition = "2021"
 +autobins = false
 +

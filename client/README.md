@@ -1,4 +1,4 @@
-# RoseOnline 0.2.0 | Mac 소스 키트
+# RoseOnline 0.2.1 | Mac 소스 키트
 
 이 키트는 Mac 실행 파일의 빌드 입력입니다. Windows 로컬 통합본은 별도 대응 소스를 사용합니다. 게임 에셋, 음악, 계정이나 실서버 설정, 설치용 글꼴, 번역기 실행 파일은 포함하지 않습니다.
 
@@ -10,10 +10,17 @@ macOS의 Xcode 명령줄 도구와 rustup이 필요합니다. 작업 디렉터�
     bash package.sh
 
 - out/client: shid0x/rose-offline-client b6430a24252ee258cbaac19c7fba01864b9f5505. common.patch를 먼저, mac.patch를 그 다음 적용합니다. 두 패치 모두 필수입니다.
-- out/rose-offline: shid0x/rose-offline f9804ae0d7f8fefc3018900430ee77faa0ce9dc6. rose-offline.patch 적용. 클라이언트가 연결하는 파일 리더, 언어 처리, 네트워크 코드만 수정합니다. 서버 배포는 없습니다.
+- out/rose-offline: shid0x/rose-offline f9804ae0d7f8fefc3018900430ee77faa0ce9dc6. rose-offline.patch 적용. 클라이언트가 연결하는 파일 리더, 언어 처리, 네트워크 및 전투 수치 계산 코드만 수정합니다. 서버 배포는 없습니다.
 - out/egui: exjam/egui cc52964889bf41d3268a553836515f7e17fc6e48. egui.patch 적용. 나머지 의존성은 공통 Cargo.toml 및 Cargo.lock에서 고정합니다.
 - 수동 적용은 해당 원본 최상단에서 git apply -p1 --check와 git apply -p1 순서입니다. 패치 경로는 절대 경로를 사용하세요. 이전 버전 패치 위에 누적 적용하지 마세요.
 - macOS 12.0 배포 대상, Rust 1.85.1, aarch64-apple-darwin. Apple Silicon에서 우선 검증합니다. Mac 진입점은 src/mac_app.rs이며 Windows src/main.rs를 실행하지 않습니다. Tokio time, CoreAudio, Metal, BC 압축, 한글 시스템 서체 및 로컬 폴더 선택을 사용합니다.
+
+## 0.2.1 호환 범위
+
+- 전직은 다음 접속에서 기존 캐릭터 직업 필드를 읽습니다. 게임 클라이언트에서 관리자용 HTTP 요청이나 권한 처리를 하지 않습니다.
+- 지원 서버는 고정 수치가 있는 본인에게만 캐릭터 정보 다음에 0x7fd 메시지를 보냅니다. 형식은 버전 1, 비트마스크, 8개 i32 LE 순서입니다. 이동속도는 100으로 나눠 달리기에 적용하며, 탈것 탑승 중에는 고정값을 사용하지 않습니다. 해제 후 재로그인하면 해당 수치는 자동 계산됩니다.
+- 구서버는 이 메시지를 전송하지 않아 기존 계산을 유지합니다. 구클라이언트는 새 메시지를 무시하므로 새 서버의 고정값 표시·이동이 일치하지 않을 수 있습니다. 실제 서버 조합별 접속 성공을 의미하지 않습니다.
+- 이 키트로는 새 작업 폴더에서 빌드하세요. macOS 외 호스트에서 실행한 타입 검사와 실제 Mac의 로그인·플레이 검증은 구분합니다.
 
 ## 실행과 확인
 

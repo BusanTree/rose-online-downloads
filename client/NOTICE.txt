@@ -1,4 +1,4 @@
-Rose Online | Unofficial desktop client 0.2.0, modified 2026-12-27
+Rose Online | Unofficial desktop client 0.2.1, modified 2026-12-28
 
 Client: https://github.com/shid0x/rose-offline-client @ b6430a24252ee258cbaac19c7fba01864b9f5505
 Based on exjam/rose-offline-client. Apache License 2.0. Changes: Mac entry point,
@@ -6,7 +6,8 @@ Metal, config loading, local font selection, language switching, UI and audio.
 
 Linked libraries: https://github.com/shid0x/rose-offline @ f9804ae0d7f8fefc3018900430ee77faa0ce9dc6
 Based on exjam/rose-offline, GNU Affero General Public License version 3.
-Modified: file path resolution, localization, shared networking, socket timeouts and recovery.
+Modified: file path resolution, localization, shared networking, socket timeouts,
+recovery and optional fixed combat values for on-foot characters.
 
 UI: https://github.com/exjam/egui @ cc52964889bf41d3268a553836515f7e17fc6e48
 MIT OR Apache-2.0 (Apache-2.0 selected here). Modified: UI text translation hook.

@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a7a0b87..22c3fed 100644
+index a7a0b87..ac77b84 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1555,7 +1555,6 @@ checksum = "0d6ef0072f8a535281e4876be788938b528e9a1d43900b82c2569af7da799125"
@@ -39,7 +39,7 @@ index a7a0b87..22c3fed 100644
  [[package]]
  name = "rose-offline-client"
 -version = "0.1.0"
-+version = "0.2.0"
++version = "0.2.1"
  dependencies = [
   "anyhow",
   "arrayvec",
@@ -54,14 +54,14 @@ index a7a0b87..22c3fed 100644
  ]
  
 diff --git a/Cargo.toml b/Cargo.toml
-index 3422271..e9bf798 100644
+index 3422271..33d07b5 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -1,6 +1,6 @@
  [package]
  name = "rose-offline-client"
 -version = "0.1.0"
-+version = "0.2.0"
++version = "0.2.1"
  edition = "2021"
  
  [dependencies]
@@ -2108,7 +2108,7 @@ index 0000000..9b6db0b
 +    }
 +}
 diff --git a/src/protocol/irose/game_client.rs b/src/protocol/irose/game_client.rs
-index 8fa9ce7..e492c0c 100644
+index 8fa9ce7..38781e3 100644
 --- a/src/protocol/irose/game_client.rs
 +++ b/src/protocol/irose/game_client.rs
 @@ -1,6 +1,5 @@
@@ -2127,7 +2127,24 @@ index 8fa9ce7..e492c0c 100644
  use rose_network_irose::{
      game_client_packets::{
          PacketClientAttack, PacketClientBankMoveItem, PacketClientBankOpen,
-@@ -69,8 +68,13 @@ use rose_network_irose::{
+@@ -41,7 +40,8 @@ use rose_network_irose::{
+         PacketServerCastSkillTargetPosition, PacketServerChangeNpcId,
+         PacketServerCharacterInventory, PacketServerCharacterQuestData, PacketServerClanCommand,
+         PacketServerClosePersonalStore, PacketServerCraftItem, PacketServerCreateItemResult,
+-        PacketServerDamageEntity, PacketServerFinishCastingSkill, PacketServerJoinZone,
++        PacketServerDamageEntity, PacketServerFinishCastingSkill, PacketServerFixedAbilityValues,
++        PacketServerJoinZone,
+         PacketServerLearnSkillResult, PacketServerLevelUpSkillResult, PacketServerLocalChat,
+         PacketServerLogoutResult, PacketServerMessenger, PacketServerMessengerChat,
+         PacketServerMoveEntity, PacketServerMoveToggle, PacketServerMoveToggleType,
+@@ -63,14 +63,20 @@ use rose_network_irose::{
+         PacketServerUpdateRecoveryRates, PacketServerUpdateSpeed, PacketServerUpdateStatusEffects,
+         PacketServerUpdateSummonPoints, PacketServerUpdateVehiclePart, PacketServerUpdateXpStamina,
+         PacketServerUseEmote, PacketServerUseItem, PacketServerWhisper, ServerPackets,
++        SERVER_FIXED_ABILITY_VALUES,
+     },
+     ClientPacketCodec, IROSE_112_TABLE,
+ };
  
  use crate::protocol::{ProtocolClient, ProtocolClientError};
  
@@ -2142,7 +2159,7 @@ index 8fa9ce7..e492c0c 100644
      client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
      server_message_tx: crossbeam_channel::Sender<ServerMessage>,
      packet_codec: Box<dyn PacketCodec + Send + Sync>,
-@@ -78,7 +82,7 @@ pub struct GameClient {
+@@ -78,7 +84,7 @@ pub struct GameClient {
  
  impl GameClient {
      pub fn new(
@@ -2151,7 +2168,27 @@ index 8fa9ce7..e492c0c 100644
          packet_codec_seed: u32,
          client_message_rx: tokio::sync::mpsc::UnboundedReceiver<ClientMessage>,
          server_message_tx: crossbeam_channel::Sender<ServerMessage>,
-@@ -1349,7 +1353,9 @@ impl GameClient {
+@@ -92,6 +98,19 @@ impl GameClient {
+     }
+ 
+     async fn handle_packet(&self, packet: &Packet) -> Result<(), anyhow::Error> {
++        if packet.command == SERVER_FIXED_ABILITY_VALUES {
++            match PacketServerFixedAbilityValues::try_from(packet) {
++                Ok(PacketServerFixedAbilityValues { fixed }) => {
++                    self.server_message_tx
++                        .send(ServerMessage::FixedAbilityValues { fixed })
++                        .ok();
++                }
++                // A newer server may use another version, that is no reason to disconnect
++                Err(error) => log::warn!("Ignoring fixed ability values: {}", error),
++            }
++            return Ok(());
++        }
++
+         match FromPrimitive::from_u16(packet.command) {
+             Some(ServerPackets::ConnectReply) => {
+                 let response = PacketConnectionReply::try_from(packet)?;
+@@ -1349,7 +1368,9 @@ impl GameClient {
              }
              ClientMessage::Chat { ref text } => {
                  connection
@@ -2162,7 +2199,7 @@ index 8fa9ce7..e492c0c 100644
                      .await?
              }
              ClientMessage::FriendListRequest => {
-@@ -1385,7 +1391,10 @@ impl GameClient {
+@@ -1385,7 +1406,10 @@ impl GameClient {
                  ref text,
              } => {
                  connection
@@ -2174,6 +2211,101 @@ index 8fa9ce7..e492c0c 100644
                      .await?
              }
              ClientMessage::ChangeAmmo {
+@@ -1881,3 +1905,94 @@ impl GameClient {
+ }
+ 
+ implement_protocol_client! { GameClient }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use rose_game_common::components::FixedAbilityValues;
++    use rose_network_common::PacketWriter;
++
++    fn receive(packet: Packet) -> (Result<(), anyhow::Error>, Vec<ServerMessage>) {
++        let (_, client_message_rx) = tokio::sync::mpsc::unbounded_channel();
++        let (server_message_tx, server_message_rx) = crossbeam_channel::unbounded();
++        let client = GameClient::new(String::new(), 0, client_message_rx, server_message_tx);
++        let result = tokio::runtime::Builder::new_current_thread()
++            .build()
++            .unwrap()
++            .block_on(client.handle_packet(&packet));
++        (result, server_message_rx.try_iter().collect())
++    }
++
++    fn fixed_values_packet(version: u8, mask: u8, values: [i32; 8]) -> Packet {
++        let mut writer = PacketWriter::new(0x7fd);
++        writer.write_u8(version);
++        writer.write_u8(mask);
++        for value in values {
++            writer.write_i32(value);
++        }
++        writer.into()
++    }
++
++    #[test]
++    fn fixed_ability_values_are_received_in_the_agreed_order() {
++        let (result, messages) = receive(fixed_values_packet(
++            1,
++            0b1111_1111,
++            [11, 12, 13, 14, 15, 16, 170, 48375],
++        ));
++        assert!(result.is_ok());
++        let [ServerMessage::FixedAbilityValues { fixed }] = &messages[..] else {
++            panic!("unexpected messages {:?}", messages);
++        };
++        assert_eq!(
++            *fixed,
++            FixedAbilityValues {
++                attack_power: Some(11),
++                defence: Some(12),
++                resistance: Some(13),
++                hit: Some(14),
++                critical: Some(15),
++                avoid: Some(16),
++                attack_speed: Some(170),
++                run_speed: Some(483.75),
++            }
++        );
++    }
++
++    #[test]
++    fn only_values_in_the_mask_are_fixed() {
++        let (_, messages) = receive(fixed_values_packet(
++            1,
++            0b1000_0000,
++            [0, 0, 0, 0, 0, 0, 0, 51234],
++        ));
++        let [ServerMessage::FixedAbilityValues { fixed }] = &messages[..] else {
++            panic!("unexpected messages {:?}", messages);
++        };
++        assert_eq!(
++            *fixed,
++            FixedAbilityValues {
++                run_speed: Some(512.34),
++                ..Default::default()
++            }
++        );
++        // The character window prints the value like this
++        assert_eq!(format!("{}", fixed.run_speed.unwrap()), "512.34");
++    }
++
++    #[test]
++    fn unknown_packets_and_versions_do_not_end_the_connection() {
++        for packet in [
++            fixed_values_packet(2, 1, [100, 0, 0, 0, 0, 0, 0, 0]),
++            fixed_values_packet(1, 1, [999_999, 0, 0, 0, 0, 0, 0, 0]),
++            PacketWriter::new(0x7fd).into(),
++            // Not used by the protocol, this is what clients before 0.2.1 do with 0x7fd
++            PacketWriter::new(0x7fe).into(),
++        ] {
++            let (result, messages) = receive(packet);
++            assert!(result.is_ok());
++            assert!(messages.is_empty());
++        }
++        assert!(<ServerPackets as FromPrimitive>::from_u16(SERVER_FIXED_ABILITY_VALUES).is_none());
++    }
++}
 diff --git a/src/protocol/irose/login_client.rs b/src/protocol/irose/login_client.rs
 index a61be3d..9604191 100644
 --- a/src/protocol/irose/login_client.rs
@@ -2345,6 +2477,49 @@ index 03e7b7c..c1385df 100644
 +            }
 +        })
  }
+diff --git a/src/systems/ability_values_system.rs b/src/systems/ability_values_system.rs
+index 3b96567..d5a19ee 100644
+--- a/src/systems/ability_values_system.rs
++++ b/src/systems/ability_values_system.rs
+@@ -7,6 +7,14 @@ use rose_game_common::components::{
+ 
+ use crate::resources::GameData;
+ 
++/// Values fixed by the server are kept when equipment, stats or status effects change.
++fn set_calculated_values(ability_values: &mut AbilityValues, calculated: AbilityValues) {
++    *ability_values = AbilityValues {
++        fixed: ability_values.fixed,
++        ..calculated
++    };
++}
++
+ pub fn ability_values_system(
+     mut query_set: ParamSet<(
+         Query<
+@@ -59,13 +67,16 @@ pub fn ability_values_system(
+             status_effects,
+         )| {
+             // Update character ability values
+-            *ability_values = game_data.ability_value_calculator.calculate(
+-                character_info,
+-                level,
+-                equipment,
+-                basic_stats,
+-                skill_list,
+-                status_effects,
++            set_calculated_values(
++                &mut ability_values,
++                game_data.ability_value_calculator.calculate(
++                    character_info,
++                    level,
++                    equipment,
++                    basic_stats,
++                    skill_list,
++                    status_effects,
++                ),
+             );
+             if let Some(recovery_rate_bonus) = recovery_rate_bonus {
+                 ability_values.additional_health_recovery += recovery_rate_bonus.hp_bonus;
 diff --git a/src/systems/background_music_system.rs b/src/systems/background_music_system.rs
 index 40d9c84..40fe2ca 100644
 --- a/src/systems/background_music_system.rs
@@ -2584,6 +2759,18 @@ index ae680e4..660656f 100644
              party_xp_a: 0,
              party_xp_b: 0,
 +            source_zone_path: Default::default(),
+         }
+     }
+ 
+diff --git a/src/systems/command_system.rs b/src/systems/command_system.rs
+index 427b0c4..59b8764 100644
+--- a/src/systems/command_system.rs
++++ b/src/systems/command_system.rs
+@@ -1250,6 +1250,7 @@ mod tests {
+             npc_store_sell_rate: 0,
+             save_mana: 0,
+             passive_max_summons: 0,
++            fixed: Default::default(),
          }
      }
  
@@ -3062,7 +3249,7 @@ index ddacdee..16b7e5b 100644
          let mut selected_response = None;
          let mut open = true;
 diff --git a/src/systems/game_connection_system.rs b/src/systems/game_connection_system.rs
-index 849c362..f3f7daa 100644
+index 849c362..8b5cd4d 100644
 --- a/src/systems/game_connection_system.rs
 +++ b/src/systems/game_connection_system.rs
 @@ -1016,10 +1016,13 @@ pub fn game_connection_system(
@@ -3083,6 +3270,34 @@ index 849c362..f3f7daa 100644
                              world
                                  .resource_mut::<Events<WorldChatBubbleEvent>>()
                                  .send(WorldChatBubbleEvent {
+@@ -1412,6 +1415,19 @@ pub fn game_connection_system(
+                         .insert(RecoveryRateBonus::new(hp_bonus, mp_bonus));
+                 }
+             }
++            Ok(ServerMessage::FixedAbilityValues { fixed }) => {
++                if let Some(player_entity) = client_entity_list.player_entity {
++                    commands.add(move |world: &mut World| {
++                        if let Some(mut ability_values) = world
++                            .get_entity_mut(player_entity)
++                            .as_mut()
++                            .and_then(|player| player.get_mut::<AbilityValues>())
++                        {
++                            ability_values.fixed = fixed;
++                        }
++                    });
++                }
++            }
+             Ok(ServerMessage::UpdateStatusEffects { entity_id, status_effects: update_status_effects, updated_values }) => {
+                 if let Some(entity) = client_entity_list.get(entity_id) {
+                     commands.add(move |world: &mut World| {
+@@ -3182,6 +3198,7 @@ mod tests {
+             npc_store_sell_rate: 0,
+             save_mana: 0,
+             passive_max_summons: 0,
++            fixed: Default::default(),
+         }
+     }
+ 
 diff --git a/src/systems/login_connection_system.rs b/src/systems/login_connection_system.rs
 index f3c4def..3619c33 100644
 --- a/src/systems/login_connection_system.rs
@@ -4576,6 +4791,18 @@ index 18a9a83..239d34a 100644
                                              });
                                          }
                                      });
+diff --git a/src/ui/ui_inventory_system.rs b/src/ui/ui_inventory_system.rs
+index 379021d..a7a2472 100644
+--- a/src/ui/ui_inventory_system.rs
++++ b/src/ui/ui_inventory_system.rs
+@@ -1006,6 +1006,7 @@ mod tests {
+             npc_store_sell_rate: 0,
+             save_mana: 0,
+             passive_max_summons: 0,
++            fixed: Default::default(),
+         }
+     }
+ 
 diff --git a/src/ui/ui_item_drop_name_system.rs b/src/ui/ui_item_drop_name_system.rs
 index c87fe29..eba2d01 100644
 --- a/src/ui/ui_item_drop_name_system.rs

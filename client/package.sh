@@ -11,6 +11,8 @@ APP=dist/RoseOnline.app
 BIN="$APP/Contents/MacOS/RoseOnline"
 ZIP="dist/RoseOnline-macOS-$arch.zip"
 plutil -lint "$APP/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")" = 0.2.1
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")" = 3
 file "$BIN" | grep -F 'Mach-O 64-bit executable'
 lipo "$BIN" -verify_arch "$arch"
 otool -L "$BIN"
@@ -27,7 +29,7 @@ done
 codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 if [ "$(uname -m)" = "$arch" ]; then
-  "$BIN" --version
+  "$BIN" --version | grep -Fx "RoseOnline 0.2.1 ${TARGET}"
   "$BIN" --mac-smoke-test
   if ! "$BIN" --mac-metal-probe; then echo 'Metal unavailable on this runner; no rendering claim.'; fi
 else
