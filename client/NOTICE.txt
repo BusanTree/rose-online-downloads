@@ -1,4 +1,4 @@
-Rose Online | Unofficial desktop client 0.2.1, modified 2026-12-28
+Rose Online | Unofficial desktop client 0.2.2, modified 2026-12-28
 
 Client: https://github.com/shid0x/rose-offline-client @ b6430a24252ee258cbaac19c7fba01864b9f5505
 Based on exjam/rose-offline-client. Apache License 2.0. Changes: Mac entry point,
@@ -10,7 +10,12 @@ Modified: file path resolution, localization, shared networking, socket timeouts
 recovery and optional fixed combat values for on-foot characters.
 
 UI: https://github.com/exjam/egui @ cc52964889bf41d3268a553836515f7e17fc6e48
-MIT OR Apache-2.0 (Apache-2.0 selected here). Modified: UI text translation hook.
+MIT OR Apache-2.0 (Apache-2.0 selected here). Modified: UI translation hook and a live IME composition underline.
+
+winit: https://github.com/exjam/winit @ 5c5519c5c192e1eb6eda5f3420d467131d3273bb
+Apache-2.0. Modified macOS marked text handling for consecutive compositions.
+Project-created artwork: RoseGarden.png (Rose Garden mark), not the original game icon.
+Mac-specific code: local Dock image, Korean font coverage, update ZIP staging.
 
 Shared overlay: Korean IME and input, live language switching, local phrase
 lookup, UI validation, connection timeout/recovery, audio device selection.
@@ -22,3 +27,5 @@ files retain their respective licenses. Modified source and build instructions
 must accompany distribution. System fonts and local game data are read at run
 time only. This port does not supply any game data. No affiliation with any
 trademark holder. See the supplied source kit and Cargo.lock for dependencies.
+
+Shared 0.2.2 changes: partial font-atlas uploads, composition tracking, optional user icon reader.

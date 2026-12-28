@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index a7a0b87..ac77b84 100644
+index a7a0b87..9fa7a18 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1555,7 +1555,6 @@ checksum = "0d6ef0072f8a535281e4876be788938b528e9a1d43900b82c2569af7da799125"
@@ -39,7 +39,7 @@ index a7a0b87..ac77b84 100644
  [[package]]
  name = "rose-offline-client"
 -version = "0.1.0"
-+version = "0.2.1"
++version = "0.2.2"
  dependencies = [
   "anyhow",
   "arrayvec",
@@ -54,14 +54,14 @@ index a7a0b87..ac77b84 100644
  ]
  
 diff --git a/Cargo.toml b/Cargo.toml
-index 3422271..33d07b5 100644
+index 3422271..fe78ba6 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -1,6 +1,6 @@
  [package]
  name = "rose-offline-client"
 -version = "0.1.0"
-+version = "0.2.1"
++version = "0.2.2"
  edition = "2021"
  
  [dependencies]
@@ -87,6 +87,31 @@ index 3422271..33d07b5 100644
  oddio = { git = "https://github.com/exjam/oddio", rev = "3c20292903fe629d7eab08c1790db70b9fddac96" }
  pelite = { git = "https://github.com/exjam/pelite", rev = "750b4aea126b1248b46e52cf2b9ad288d01e698c" }
  winit = { git = "https://github.com/exjam/winit", rev = "5c5519c5c192e1eb6eda5f3420d467131d3273bb" }
+diff --git a/src/app_icon.rs b/src/app_icon.rs
+new file mode 100644
+index 0000000..2e5d35a
+--- /dev/null
++++ b/src/app_icon.rs
+@@ -0,0 +1,19 @@
++//! Optional, memory-only user-supplied icon. The executable is never run.
++use rose_file_readers::{VfsFile, VirtualFilesystem};
++
++pub fn original_icon(vfs: &VirtualFilesystem) -> Option<Vec<u8>> {
++    let exe = match vfs.open_file("trose.exe").ok()? {
++        VfsFile::Buffer(buffer) => buffer,
++        VfsFile::View(view) => view.into(),
++    };
++    icon_of_program(&exe)
++}
++
++/// Programs show their first icon.
++fn icon_of_program(exe: &[u8]) -> Option<Vec<u8>> {
++    let file = pelite::PeFile::from_bytes(exe).ok()?;
++    let (_, icon) = file.resources().ok()?.icons().find_map(Result::ok)?;
++    let mut ico = Vec::new();
++    icon.write(&mut ico).ok()?;
++    Some(ico)
++}
 diff --git a/src/audio/mod.rs b/src/audio/mod.rs
 index d98b882..1a70f06 100644
 --- a/src/audio/mod.rs
@@ -318,10 +343,17 @@ index 7c0ae2f..142add3 100644
      Whisper(String, String),
      Announce(Option<String>, String),
 diff --git a/src/lib.rs b/src/lib.rs
-index 8b8cd73..570538f 100644
+index 8b8cd73..e12ed5b 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -43,12 +43,14 @@ pub mod components;
+@@ -37,18 +37,21 @@ use rose_file_readers::{
+ };
+ 
+ pub mod animation;
++pub mod app_icon;
+ pub mod audio;
+ pub mod bundles;
+ pub mod components;
  pub mod effect_loader;
  pub mod events;
  pub mod exe_resource_loader;
@@ -336,7 +368,7 @@ index 8b8cd73..570538f 100644
  pub mod ui;
  pub mod vfs_asset_io;
  pub mod zms_asset_loader;
-@@ -63,6 +65,10 @@ use events::{
+@@ -63,6 +66,10 @@ use events::{
      SkillHitSoundEvent, SpawnEffectEvent, SpawnProjectileEvent, SystemFuncEvent, UseItemEvent,
      WorldChatBubbleEvent, WorldConnectionEvent, ZoneEvent,
  };
@@ -347,7 +379,7 @@ index 8b8cd73..570538f 100644
  use model_loader::ModelLoader;
  use render::{DamageDigitMaterial, RoseRenderPlugin};
  use resources::{
-@@ -274,6 +280,8 @@ pub struct GameConfig {
+@@ -274,6 +281,8 @@ pub struct GameConfig {
      pub data_version: String,
      pub network_version: String,
      pub ui_version: String,
@@ -356,7 +388,7 @@ index 8b8cd73..570538f 100644
  }
  
  impl Default for GameConfig {
-@@ -282,6 +290,7 @@ impl Default for GameConfig {
+@@ -282,6 +291,7 @@ impl Default for GameConfig {
              data_version: "irose".into(),
              network_version: "irose".into(),
              ui_version: "irose".into(),
@@ -364,7 +396,7 @@ index 8b8cd73..570538f 100644
          }
      }
  }
-@@ -380,6 +389,9 @@ impl Default for SoundConfig {
+@@ -380,6 +390,9 @@ impl Default for SoundConfig {
  #[derive(Default, Deserialize)]
  #[serde(default)]
  pub struct Config {
@@ -374,7 +406,7 @@ index 8b8cd73..570538f 100644
      pub account: AccountConfig,
      pub auto_login: AutoLoginConfig,
      pub filesystem: FilesystemConfig,
-@@ -402,8 +414,9 @@ pub fn load_config(path: &Path) -> Config {
+@@ -402,8 +415,9 @@ pub fn load_config(path: &Path) -> Config {
          }
      };
  
@@ -386,7 +418,7 @@ index 8b8cd73..570538f 100644
              println!("Read configuration from {}", path.to_string_lossy());
              config
          }
-@@ -489,6 +502,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -489,6 +503,9 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
              (1920.0, 1080.0)
          };
  
@@ -396,7 +428,7 @@ index 8b8cd73..570538f 100644
      let mut app = App::new();
  
      // Must Initialise asset server before asset plugin
-@@ -575,6 +591,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -575,6 +592,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
              ..Default::default()
          },
          OddioPlugin,
@@ -404,7 +436,7 @@ index 8b8cd73..570538f 100644
      ));
  
      // Initialise rose stuff
-@@ -1003,6 +1020,28 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -1003,6 +1021,28 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
  
      app.add_systems(PostUpdate, ui_drag_and_drop_system);
  
@@ -433,7 +465,7 @@ index 8b8cd73..570538f 100644
      // Setup network
      let (network_thread_tx, network_thread_rx) =
          tokio::sync::mpsc::unbounded_channel::<NetworkThreadMessage>();
-@@ -1016,6 +1055,10 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -1016,6 +1056,10 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
              login_connection_system,
              world_connection_system,
              game_connection_system,
@@ -444,7 +476,7 @@ index 8b8cd73..570538f 100644
          ),
      );
  
-@@ -1043,6 +1086,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -1043,6 +1087,7 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
  
      match config.game.data_version.as_str() {
          "irose" => {
@@ -452,7 +484,7 @@ index 8b8cd73..570538f 100644
              app.add_systems(Startup, load_game_data_irose);
          }
          "custom" => {}
-@@ -1096,32 +1140,52 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
+@@ -1096,32 +1141,52 @@ fn run_client(config: &Config, app_state: AppState, mut systems_config: SystemsC
      network_thread.join().ok();
  }
  
@@ -525,7 +557,7 @@ index 8b8cd73..570538f 100644
      let character_motion_database = Arc::new(
          rose_data_irose::get_character_motion_database(
              &vfs_resource.vfs,
-@@ -1135,10 +1199,6 @@ fn load_game_data_irose(
+@@ -1135,10 +1200,6 @@ fn load_game_data_irose(
          rose_data_irose::get_zone_database(&vfs_resource.vfs, string_database.clone())
              .expect("Failed to load zone database"),
      );
@@ -536,7 +568,7 @@ index 8b8cd73..570538f 100644
      let sounds = rose_data_irose::get_sound_database(&vfs_resource.vfs)
          .expect("Failed to load sound database");
  
-@@ -1156,33 +1216,23 @@ fn load_game_data_irose(
+@@ -1156,33 +1217,23 @@ fn load_game_data_irose(
          ),
          animation_event_flags: rose_data_irose::get_animation_event_flags(),
          character_motion_database,
@@ -574,7 +606,7 @@ index 8b8cd73..570538f 100644
          string_database,
          zones,
          zone_list,
-@@ -1279,16 +1329,10 @@ fn load_common_game_data(
+@@ -1279,16 +1330,10 @@ fn load_common_game_data(
      ));
  
      let mut fonts = egui::FontDefinitions::default();
@@ -4030,6 +4062,316 @@ index 0000000..650ee64
 +        assert_eq!(text_box.text, "안녕 하세요");
 +    }
 +}
+diff --git a/src/text_input/glyph_upload.rs b/src/text_input/glyph_upload.rs
+new file mode 100644
+index 0000000..db6a8e1
+--- /dev/null
++++ b/src/text_input/glyph_upload.rs
+@@ -0,0 +1,303 @@
++//! Sends new glyphs to the gpu without sending the whole font texture again.
++//!
++//! egui draws a character into its font texture the first time it is used. `bevy_egui`
++//! then converts and uploads the full texture, 2048 pixels wide. English never notices,
++//! its few letters are all there after a moment. In Korean nearly every key makes a
++//! syllable which was not used before, so nearly every key cost a full upload.
++
++use bevy::{
++    prelude::{
++        App, Entity, ExtractSchedule, Handle, Image, IntoSystemConfigs, PostUpdate, Query, Res,
++        ResMut, Resource, With,
++    },
++    render::{
++        render_asset::RenderAssets,
++        render_resource::{Extent3d, ImageCopyTexture, ImageDataLayout, Origin3d, TextureAspect},
++        renderer::RenderQueue,
++        MainWorld, Render, RenderApp, RenderSet,
++    },
++    window::Window,
++};
++use bevy_egui::{
++    egui::{ColorImage, ImageData, TextureId},
++    render_systems::ExtractedEguiTextures,
++    update_egui_textures_system, EguiManagedTextures, EguiRenderOutput, EguiSet,
++};
++
++/// Some pixels which replace a part of a texture on the gpu.
++struct GlyphUpload {
++    image: Handle<Image>,
++    pos: [usize; 2],
++    size: [usize; 2],
++    rgba: Vec<u8>,
++}
++
++/// Exists in both worlds, the uploads move from the main to the render world.
++#[derive(Default, Resource)]
++struct GlyphUploads(Vec<GlyphUpload>);
++
++pub(super) fn build(app: &mut App) {
++    // Without a gpu nobody would take the uploads
++    let Ok(render_app) = app.get_sub_app_mut(RenderApp) else {
++        return;
++    };
++    render_app
++        .init_resource::<GlyphUploads>()
++        .add_systems(ExtractSchedule, extract_glyphs_system)
++        // New textures are created in Prepare
++        .add_systems(Render, upload_glyphs_system.in_set(RenderSet::Queue));
++
++    app.init_resource::<GlyphUploads>().add_systems(
++        PostUpdate,
++        take_glyphs_system
++            .after(EguiSet::ProcessOutput)
++            .before(update_egui_textures_system),
++    );
++}
++
++/// Take the changes of the font texture before `bevy_egui` creates a new texture for them.
++fn take_glyphs_system(
++    mut uploads: ResMut<GlyphUploads>,
++    mut textures: ResMut<EguiManagedTextures>,
++    mut query: Query<(Entity, &mut EguiRenderOutput), With<Window>>,
++) {
++    for (window, mut output) in query.iter_mut() {
++        if output.textures_delta.set.is_empty() {
++            continue;
++        }
++
++        let mut others = Vec::new();
++        for (id, delta) in std::mem::take(&mut output.textures_delta.set) {
++            // A change of a texture which gets replaced in this frame belongs to the new one
++            let replaced = others.iter().any(|(other, _)| *other == id);
++            let texture = match id {
++                TextureId::Managed(texture) if !replaced => textures.get_mut(&(window, texture)),
++                _ => None,
++            };
++            match (texture, delta.pos, &delta.image) {
++                (Some(texture), Some(pos), ImageData::Font(glyphs)) => {
++                    let glyphs = ColorImage {
++                        size: glyphs.size,
++                        pixels: glyphs.srgba_pixels(None).collect(),
++                    };
++                    // bevy_egui starts from this copy if it has to create the texture again
++                    copy_rect(&mut texture.color_image, pos, &glyphs);
++                    uploads.0.push(GlyphUpload {
++                        image: texture.handle.clone_weak(),
++                        pos,
++                        size: glyphs.size,
++                        // The same conversion as in bevy_egui
++                        rgba: glyphs
++                            .pixels
++                            .iter()
++                            .flat_map(|color| color.to_srgba_unmultiplied())
++                            .collect(),
++                    });
++                }
++                _ => others.push((id, delta)),
++            }
++        }
++        output.textures_delta.set = others;
++    }
++}
++
++fn copy_rect(target: &mut ColorImage, [x, y]: [usize; 2], source: &ColorImage) {
++    let [width, height] = source.size;
++    for row in 0..height {
++        let start = (y + row) * target.size[0] + x;
++        target.pixels[start..start + width]
++            .copy_from_slice(&source.pixels[row * width..(row + 1) * width]);
++    }
++}
++
++fn extract_glyphs_system(mut main_world: ResMut<MainWorld>, mut uploads: ResMut<GlyphUploads>) {
++    uploads
++        .0
++        .append(&mut main_world.resource_mut::<GlyphUploads>().0);
++}
++
++fn upload_glyphs_system(
++    mut uploads: ResMut<GlyphUploads>,
++    textures: Res<ExtractedEguiTextures>,
++    images: Res<RenderAssets<Image>>,
++    queue: Res<RenderQueue>,
++) {
++    uploads.0.retain(|upload| {
++        let Some(image) = images.get(&upload.image) else {
++            // Wait for a texture which is still in use, it can take another frame
++            return textures
++                .egui_textures
++                .values()
++                .any(|handle| *handle == upload.image);
++        };
++        let [width, height] = upload.size.map(|side| side as u32);
++        queue.write_texture(
++            ImageCopyTexture {
++                texture: &image.texture,
++                mip_level: 0,
++                origin: Origin3d {
++                    x: upload.pos[0] as u32,
++                    y: upload.pos[1] as u32,
++                    z: 0,
++                },
++                aspect: TextureAspect::All,
++            },
++            &upload.rgba,
++            ImageDataLayout {
++                offset: 0,
++                bytes_per_row: Some(width * 4),
++                rows_per_image: None,
++            },
++            Extent3d {
++                width,
++                height,
++                depth_or_array_layers: 1,
++            },
++        );
++        false
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use std::time::{Duration, Instant};
++
++    use bevy::prelude::{AddAsset, Assets};
++    use bevy_egui::{egui, EguiSettings};
++
++    use super::*;
++
++    /// The part of the game between egui and the gpu, `ours` is off for plain `bevy_egui`
++    fn texture_app(ours: bool) -> (App, Entity) {
++        let mut app = App::new();
++        app.add_plugins((bevy::MinimalPlugins, bevy::asset::AssetPlugin::default()))
++            .add_asset::<Image>()
++            .init_resource::<EguiSettings>()
++            .init_resource::<EguiManagedTextures>()
++            .init_resource::<GlyphUploads>()
++            .add_systems(PostUpdate, update_egui_textures_system);
++        if ours {
++            app.add_systems(
++                PostUpdate,
++                take_glyphs_system.before(update_egui_textures_system),
++            );
++        }
++        let window = app
++            .world
++            .spawn((Window::default(), EguiRenderOutput::default()))
++            .id();
++        (app, window)
++    }
++
++    fn update(app: &mut App, window: Entity, delta: &egui::TexturesDelta) -> Duration {
++        app.world
++            .get_mut::<EguiRenderOutput>(window)
++            .unwrap()
++            .textures_delta = delta.clone();
++        let start = Instant::now();
++        app.update();
++        start.elapsed()
++    }
++
++    fn game_fonts() -> egui::Context {
++        let ctx = egui::Context::default();
++        let mut fonts = egui::FontDefinitions::default();
++        crate::localization::add_korean_font(&mut fonts);
++        ctx.set_fonts(fonts);
++        ctx
++    }
++
++    fn draw(ctx: &egui::Context, text: &str) -> egui::TexturesDelta {
++        ctx.run(Default::default(), |ctx| {
++            egui::CentralPanel::default().show(ctx, |ui| ui.label(text));
++        })
++        .textures_delta
++    }
++
++    fn font_texture(app: &App, window: Entity) -> (Handle<Image>, Vec<u8>) {
++        let texture = &app.world.resource::<EguiManagedTextures>()[&(window, 0)];
++        let image = app.world.resource::<Assets<Image>>().get(&texture.handle);
++        (texture.handle.clone(), image.unwrap().data.clone())
++    }
++
++    #[test]
++    fn new_syllables_keep_the_texture_and_give_the_same_pixels() {
++        let ctx = game_fonts();
++        let (mut plain, plain_window) = texture_app(false);
++        let (mut ours, our_window) = texture_app(true);
++
++        // What the texture on the gpu looks like
++        let mut gpu = (Handle::default(), Vec::new());
++        let mut in_place = 0;
++        for text in ["Rose Online", "ㅎ", "하", "한", "한ㄱ", "한그", "한글", "한글 입력"] {
++            let delta = draw(&ctx, text);
++            update(&mut plain, plain_window, &delta);
++            update(&mut ours, our_window, &delta);
++
++            let (handle, data) = font_texture(&ours, our_window);
++            if handle != gpu.0 {
++                gpu = (handle, data);
++            }
++            for upload in std::mem::take(&mut ours.world.resource_mut::<GlyphUploads>().0) {
++                assert_eq!(upload.image, gpu.0);
++                in_place += 1;
++                let [width, height] = upload.size;
++                for row in 0..height {
++                    let start = ((upload.pos[1] + row) * 2048 + upload.pos[0]) * 4;
++                    gpu.1[start..start + width * 4]
++                        .copy_from_slice(&upload.rgba[row * width * 4..(row + 1) * width * 4]);
++                }
++            }
++            assert!(gpu.1 == font_texture(&plain, plain_window).1, "{}", text);
++        }
++        assert!(in_place >= 5, "only {} changes were made in place", in_place);
++    }
++
++    #[test]
++    fn changes_of_a_replaced_texture_are_left_to_bevy_egui() {
++        let ctx = game_fonts();
++        let (mut ours, window) = texture_app(true);
++        let mut delta = draw(&ctx, "Rose");
++        delta.append(draw(&ctx, "Rose 한"));
++        assert!(delta.set.len() > 1);
++        update(&mut ours, window, &delta);
++        assert!(ours.world.resource::<GlyphUploads>().0.is_empty());
++    }
++
++    /// cargo test --release --lib typing_cost -- --ignored --nocapture
++    #[test]
++    #[ignore = "prints timings"]
++    fn typing_cost() {
++        for used in [100, 1000, 3000] {
++            let ctx = game_fonts();
++            let (mut plain, plain_window) = texture_app(false);
++            let (mut ours, our_window) = texture_app(true);
++            // Only every third syllable, so there are unused ones left to type
++            let seen: String = ('가'..='힣').step_by(3).take(used).collect();
++            let delta = draw(&ctx, &seen);
++            update(&mut plain, plain_window, &delta);
++            update(&mut ours, our_window, &delta);
++
++            let (mut before, mut after) = (Vec::new(), Vec::new());
++            for syllable in ('가'..='힣').skip(1).step_by(3).take(20) {
++                let delta = draw(&ctx, &format!("{}{}", seen, syllable));
++                assert!(!delta.set.is_empty());
++                before.push(update(&mut plain, plain_window, &delta));
++                after.push(update(&mut ours, our_window, &delta));
++            }
++            before.sort();
++            after.sort();
++            let texture = &plain.world.resource::<EguiManagedTextures>()[&(plain_window, 0)];
++            println!(
++                "{} syllables used, texture {:?} {:.1} MB: per new syllable before {:?} (max {:?}), after {:?} (max {:?})",
++                used,
++                texture.color_image.size,
++                texture.color_image.pixels.len() as f32 * 4.0 / 1048576.0,
++                before[10],
++                before[19],
++                after[10],
++                after[19],
++            );
++        }
++    }
++}
+\ No newline at end of file
 diff --git a/src/text_input/limited_text.rs b/src/text_input/limited_text.rs
 new file mode 100644
 index 0000000..362caab
@@ -4223,10 +4565,10 @@ index 0000000..362caab
 +}
 diff --git a/src/text_input/mod.rs b/src/text_input/mod.rs
 new file mode 100644
-index 0000000..81589e7
+index 0000000..6f35db5
 --- /dev/null
 +++ b/src/text_input/mod.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,377 @@
 +//! Korean (IME) input for the text boxes of the game.
 +//!
 +//! winit only talks to the IME when it is enabled for the window, and `bevy_egui`
@@ -4235,6 +4577,7 @@ index 0000000..81589e7
 +
 +mod character_name;
 +mod composition;
++mod glyph_upload;
 +mod limited_text;
 +
 +pub use character_name::{validate_character_name, NameError, NAME_LIMIT};
@@ -4270,6 +4613,7 @@ index 0000000..81589e7
 +                PostUpdate,
 +                update_window_ime_system.after(EguiSet::ProcessOutput),
 +            );
++        glyph_upload::build(app);
 +    }
 +}
 +
@@ -4288,6 +4632,12 @@ index 0000000..81589e7
 +
 +fn suppressed_key() -> egui::Id {
 +    egui::Id::new("text_input_suppressed_ime")
++}
++
++/// Our egui underlines the composing text while this is set, instead of drawing it as a
++/// selection. The changing box around the last syllable made the text look like it stutters.
++fn mark_composing(ctx: &egui::Context, composing: bool) {
++    ctx.data_mut(|data| data.insert_temp(egui::Id::new("ime_composing"), composing));
 +}
 +
 +/// Unselect the composing text, otherwise the next key would replace it.
@@ -4338,6 +4688,7 @@ index 0000000..81589e7
 +
 +    let Some(focus) = focus else {
 +        state.composer.observe(&inputs);
++        mark_composing(ctx, false);
 +        return;
 +    };
 +
@@ -4357,10 +4708,12 @@ index 0000000..81589e7
 +        state.restart = true;
 +        collapse_selection(ctx, focus);
 +        state.composer.observe(&inputs);
++        mark_composing(ctx, false);
 +        return;
 +    }
 +
 +    state.composer.apply(&inputs, &mut egui_input.events);
++    mark_composing(ctx, state.composer.is_composing());
 +}
 +
 +fn update_window_ime_system(
@@ -4485,6 +4838,83 @@ index 0000000..81589e7
 +        preedit(&mut app, window, "한");
 +        app.update();
 +        assert_eq!(app.world.resource::<Typed>().0, "한");
++    }
++
++    fn is_marked(app: &mut App, window: Entity) -> bool {
++        let mut ctx = app.world.get_mut::<EguiContext>(window).unwrap();
++        ctx.get_mut()
++            .data(|data| data.get_temp(egui::Id::new("ime_composing")))
++            .unwrap()
++    }
++
++    #[test]
++    fn only_the_composing_text_is_marked() {
++        let (mut app, window) = test_app();
++        focus(&mut app, window);
++        assert!(!is_marked(&mut app, window));
++        preedit(&mut app, window, "한");
++        app.update();
++        assert!(is_marked(&mut app, window));
++        // No event in this frame, the syllable is still open
++        app.update();
++        assert!(is_marked(&mut app, window));
++
++        preedit(&mut app, window, "");
++        app.world.resource_mut::<Events<Ime>>().send(Ime::Commit {
++            window,
++            value: "한".into(),
++        });
++        app.update();
++        assert!(!is_marked(&mut app, window));
++
++        preedit(&mut app, window, "ㄱ");
++        app.update();
++        assert!(is_marked(&mut app, window));
++        let mut ctx = app.world.get_mut::<EguiContext>(window).unwrap();
++        ctx.get_mut()
++            .memory_mut(|memory| memory.surrender_focus(egui::Id::new("text_box")));
++        app.update();
++        assert!(!is_marked(&mut app, window));
++        assert_eq!(app.world.resource::<Typed>().0, "한ㄱ");
++    }
++
++    #[test]
++    fn composing_text_is_underlined_and_a_selection_is_a_box() {
++        let ctx = egui::Context::default();
++        let id = egui::Id::new("text_box");
++        let mut text = "한글".to_string();
++        let mut selection_height = |composing: bool| {
++            ctx.memory_mut(|memory| memory.request_focus(id));
++            mark_composing(&ctx, composing);
++            let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
++            state.set_ccursor_range(Some(CCursorRange::two(
++                egui::text::CCursor::new(1),
++                egui::text::CCursor::new(2),
++            )));
++            state.store(&ctx, id);
++            let output = ctx.run(Default::default(), |ctx| {
++                egui::Area::new("area").show(ctx, |ui| {
++                    ui.add(egui::TextEdit::singleline(&mut text).id(id).frame(false));
++                });
++            });
++            let rects: Vec<f32> = output
++                .shapes
++                .iter()
++                .filter_map(|shape| match &shape.1 {
++                    egui::Shape::Rect(rect) if rect.fill != egui::Color32::TRANSPARENT => {
++                        Some(rect.rect.height())
++                    }
++                    _ => None,
++                })
++                .collect();
++            assert!(rects.len() <= 1);
++            rects.first().copied().unwrap_or_default()
++        };
++        // egui does not show an area in its first frame
++        selection_height(false);
++        assert!(selection_height(false) > 8.0);
++        assert!((selection_height(true) - 1.0).abs() < 0.01);
++        assert!(selection_height(false) > 8.0);
 +    }
 +
 +    #[test]

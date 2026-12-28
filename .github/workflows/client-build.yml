@@ -22,7 +22,8 @@ jobs:
           persist-credentials: false
       - name: Reject private or non-code content
         run: |
-          if find client client-tests -type f ! -name '*.patch' ! -name '*.sh' ! -name '*.ps1' ! -name '*.plist' ! -name '*.txt' ! -name '*.md' ! -name '*.example' | grep .; then echo "unexpected file type"; exit 1; fi
+          if find client client-tests -type f ! -name '*.patch' ! -name '*.sh' ! -name '*.ps1' ! -name '*.plist' ! -name '*.txt' ! -name '*.md' ! -name '*.example' ! -path client/RoseDock.m ! -path client/RoseUpdate.swift ! -path client/RoseGarden.png | grep .; then echo "unexpected file type"; exit 1; fi
+          echo 'c081655a5ac3a16b5b74d276ee3988991a3427f09481a774e0bed294e538665a  client/RoseGarden.png' | sha256sum -c -
           if grep -rn 'GIT binary patch' --include='*.patch' client client-tests; then exit 1; fi
           if grep -rlI $'\r' --include='*.patch' client client-tests; then echo "patch has CRLF"; exit 1; fi
           if grep -rnoE '([0-9]{1,3}\.){3}[0-9]{1,3}' client client-tests | grep -vE ':(127\.0\.0\.1|0\.0\.0\.0|255\.255\.255\.255)$'; then echo "IP address found"; exit 1; fi
@@ -56,10 +57,6 @@ jobs:
             ~/.cargo/git
             client/out/target
           key: client-arm64-1.85.1-${{ github.run_id }}
-      - name: Check the packaging script that ships in the source kit
-        run: |
-          bash client/package.sh
-          rm -f client/dist/*.zip client/dist/SHA256SUMS*
       - name: Licences and source pointer
         run: |
           RES="$PWD/client/dist/RoseOnline.app/Contents/Resources"
@@ -69,16 +66,17 @@ jobs:
             echo "Complete corresponding source (AGPL-3.0): pinned upstream commits, patches, build script"
             echo "https://github.com/$GITHUB_REPOSITORY/tree/$GITHUB_SHA/client"
           } > "$RES/SOURCE.txt"
-      - name: Sign (ad hoc) and package
+      - name: Sign (ad hoc), check and package with the script from the source kit
         run: |
+          bash client/package.sh
           cd client/dist
-          plutil -lint RoseOnline.app/Contents/Info.plist
-          xattr -cr RoseOnline.app
-          codesign --force --sign - RoseOnline.app
-          codesign --verify --strict --verbose=2 RoseOnline.app
-          ditto -c -k --keepParent RoseOnline.app RoseOnline-macOS-arm64.zip
+          rm -f RoseOnline-source.zip SHA256SUMS.txt
           (cd .. && zip -qr dist/RoseOnline-macOS-source-kit.zip . -x 'out/*' 'dist/*')
           shasum -a 256 *.zip | tee SHA256SUMS-macOS.txt; stat -f '%z %N' *.zip
+          # Update feed values must describe the executable inside the final archive
+          unzip -p RoseOnline-macOS-arm64.zip RoseOnline.app/Contents/MacOS/RoseOnline > "$RUNNER_TEMP/final-exe"
+          cmp "$RUNNER_TEMP/final-exe" RoseOnline.app/Contents/MacOS/RoseOnline
+          echo "FEED exeBytes=$(stat -f %z "$RUNNER_TEMP/final-exe") exeSha256=$(shasum -a 256 "$RUNNER_TEMP/final-exe" | cut -d' ' -f1)"
       - name: Render all materials on Metal (test only, not shipped)
         run: |
           cd client/out/client
@@ -118,15 +116,21 @@ jobs:
         run: |
           sw_vers; shasum -a 256 -c SHA256SUMS-macOS.txt
           mkdir -p "확인 폴더"; ditto -x -k RoseOnline-macOS-arm64.zip "확인 폴더"
-          APP="확인 폴더/RoseOnline.app"; BIN="$APP/Contents/MacOS/RoseOnline"
-          codesign --verify --strict --verbose=2 "$APP"
-          "$BIN" --version
+          APP="확인 폴더/RoseOnline.app"; BIN="$APP/Contents/MacOS/RoseOnline"; HELPER="$APP/Contents/MacOS/RoseUpdate"
+          codesign --verify --strict --verbose=2 "$APP"; codesign --verify --strict --verbose=2 "$HELPER"
+          VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
+          "$BIN" --version | grep -Fx "RoseOnline $VERSION aarch64-apple-darwin"
           "$BIN" --mac-smoke-test
-          test "$(lipo -archs "$BIN")" = arm64
-          vtool -show-build "$BIN"
-          if otool -L "$BIN" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then echo "non-system library"; exit 1; fi
-          # /Users/runner is GitHub's public build machine account, anything else would be a leak
-          if strings -a "$BIN" | grep -oE '/Users/[A-Za-z0-9._-]+' | sort -u | grep -vx '/Users/runner'; then echo "personal path leaked"; exit 1; fi
-          if find "$APP" -type f | grep -iE '\.(idx|vfs|dds|ogg|wav|mp3|ttf|otf|ttc|zms|stb|stl)$'; then echo "game data found"; exit 1; fi
+          # Never start the helper without --self-test here, that would contact the update feed
+          "$HELPER" --self-test
+          for f in "$BIN" "$HELPER"; do
+            test "$(lipo -archs "$f")" = arm64
+            vtool -show-build "$f" | tee "$RUNNER_TEMP/build.txt"; grep -E 'minos 12\.0$' "$RUNNER_TEMP/build.txt"
+            if otool -L "$f" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/Library/)'; then echo "non-system library"; exit 1; fi
+            # /Users/runner is GitHub's public build machine account, anything else would be a leak
+            if strings -a "$f" | grep -oE '/Users/[A-Za-z0-9._-]+' | sort -u | grep -vx '/Users/runner'; then echo "personal path leaked"; exit 1; fi
+          done
+          test -s "$APP/Contents/Resources/RoseGarden.icns"
+          if find "$APP" -type f | grep -iE '\.(idx|vfs|dds|ogg|wav|mp3|ttf|otf|ttc|zms|stb|stl|ico|png)$'; then echo "game data or loose image found"; exit 1; fi
           grep -c 'embedded font' "$APP/Contents/Resources/THIRD-PARTY-LICENSES.txt"
           "$BIN" --mac-metal-probe || true

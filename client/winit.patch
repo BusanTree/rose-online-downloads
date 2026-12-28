@@ -1,0 +1,19 @@
+diff --git a/src/platform_impl/macos/view.rs b/src/platform_impl/macos/view.rs
+index 103ce3b..d3ff577 100644
+--- a/src/platform_impl/macos/view.rs
++++ b/src/platform_impl/macos/view.rs
+@@ -338,9 +338,11 @@ declare_class!(
+                 self.queue_event(WindowEvent::Ime(Ime::Enabled));
+             }
+ 
+-            // Don't update self.state to preedit when we've just commited a string, since the following
+-            // preedit string will be None anyway.
+-            if self.state.ime_state != ImeState::Commited {
++            // AppKit may commit one syllable and immediately mark the next
++            // within the same keyDown. Keep a nonempty new mark: otherwise
++            // key_down clears it and the next insertText loses its context.
++            // Empty post-commit marks keep the existing duplicate guard.
++            if self.state.ime_state != ImeState::Commited || !preedit_string.is_empty() {
+                 self.state.ime_state = ImeState::Preedit;
+             }
+ 

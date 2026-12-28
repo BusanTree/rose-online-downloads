@@ -3,12 +3,13 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>local.roseoffline.macclient</string>
+  <key>CFBundleIconFile</key><string>RoseGarden.icns</string>
   <key>CFBundleName</key><string>RoseOnline</string>
   <key>CFBundleDisplayName</key><string>Rose Online</string>
   <key>CFBundleExecutable</key><string>RoseOnline</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.2.1</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>0.2.2</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>

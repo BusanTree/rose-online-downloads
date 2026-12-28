@@ -46,3 +46,38 @@ index bc71c2b..21257b6 100644
 +pub(crate) fn translate_text(text: &str) -> Option<String> {
 +    TEXT_TRANSLATOR.get().and_then(|translator| translator(text))
 +}
+diff --git a/crates/egui/src/widgets/text_edit/builder.rs b/crates/egui/src/widgets/text_edit/builder.rs
+index 8c25fe3..84d5b41 100644
+--- a/crates/egui/src/widgets/text_edit/builder.rs
++++ b/crates/egui/src/widgets/text_edit/builder.rs
+@@ -1114,8 +1114,16 @@ fn paint_cursor_selection(
+         return;
+     }
+ 
++    // The game sets this while the selection is the text being composed by an IME.
++    // It gets an underline, as the box of a selection jumps with every syllable.
++    let composing = ui.data(|data| data.get_temp::<bool>(Id::new("ime_composing"))) == Some(true);
++
+     // We paint the cursor selection on top of the text, so make it transparent:
+-    let color = ui.visuals().selection.bg_fill.linear_multiply(0.5);
++    let color = if composing {
++        ui.visuals().selection.stroke.color
++    } else {
++        ui.visuals().selection.bg_fill.linear_multiply(0.5)
++    };
+     let [min, max] = cursor_range.sorted_cursors();
+     let min = min.rcursor;
+     let max = max.rcursor;
+@@ -1137,10 +1145,8 @@ fn paint_cursor_selection(
+             };
+             row.rect.right() + newline_size
+         };
+-        let rect = Rect::from_min_max(
+-            pos + vec2(left, row.min_y()),
+-            pos + vec2(right, row.max_y()),
+-        );
++        let top = if composing { row.max_y() - 1.0 } else { row.min_y() };
++        let rect = Rect::from_min_max(pos + vec2(left, top), pos + vec2(right, row.max_y()));
+         painter.rect_filled(rect, 0.0, color);
+     }
+ }
